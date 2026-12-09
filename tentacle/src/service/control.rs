@@ -1,8 +1,11 @@
-use futures::prelude::*;
+use futures::{prelude::*, task::AtomicWaker};
 use nohash_hasher::IntMap;
 
+use std::collections::VecDeque;
 use std::fmt::Debug;
+use std::pin::Pin;
 use std::sync::{Arc, atomic::Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::{
@@ -10,7 +13,7 @@ use crate::{
     channel::mpsc,
     context::{PendingDataGuard, PendingDataReservation, SessionContext},
     error::SendErrorKind,
-    lock::RwLock,
+    lock::{Mutex, RwLock},
     multiaddr::Multiaddr,
     service::{
         TargetProtocol, TargetSession,
@@ -22,6 +25,67 @@ use std::sync::atomic::AtomicBool;
 
 type Result = std::result::Result<(), SendErrorKind>;
 type SessionRegistry = Arc<RwLock<IntMap<SessionId, Arc<SessionContext>>>>;
+
+struct BlockedSessionsInner {
+    queue: Mutex<VecDeque<SessionContext>>,
+    waker: AtomicWaker,
+}
+
+impl Default for BlockedSessionsInner {
+    fn default() -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::new()),
+            waker: AtomicWaker::new(),
+        }
+    }
+}
+
+/// Queue-independent notification channel for sessions that breached their
+/// send-buffer budget.
+///
+/// Each session can transition into `LimitReached` at most once (guarded by
+/// `SessionContext::closed.swap(true)`), so storing notifications here is
+/// bounded by the number of active sessions and ensures a full `service_task`
+/// queue or a cancelled send future can never drop a close notification.
+#[derive(Clone, Default)]
+pub(crate) struct BlockedSessions {
+    inner: Arc<BlockedSessionsInner>,
+}
+
+impl BlockedSessions {
+    pub(crate) fn push(&self, context: SessionContext) {
+        self.inner.queue.lock().push_back(context);
+        self.inner.waker.wake();
+    }
+
+    pub(crate) fn try_pop(&self) -> Option<SessionContext> {
+        self.inner.queue.lock().pop_front()
+    }
+
+    pub(crate) fn next(&self) -> NextBlockedSession<'_> {
+        NextBlockedSession { blocked: self }
+    }
+}
+
+pub(crate) struct NextBlockedSession<'a> {
+    blocked: &'a BlockedSessions,
+}
+
+impl Future for NextBlockedSession<'_> {
+    type Output = SessionContext;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if let Some(context) = self.blocked.try_pop() {
+            return Poll::Ready(context);
+        }
+        self.blocked.inner.waker.register(cx.waker());
+        // Re-check after registering the waker to prevent missed wakeups.
+        match self.blocked.try_pop() {
+            Some(context) => Poll::Ready(context),
+            None => Poll::Pending,
+        }
+    }
+}
 
 fn resolve_target_sessions(
     sessions: &SessionRegistry,
@@ -49,29 +113,27 @@ fn resolve_target_sessions(
 
 fn protocol_message_task(
     sessions: &SessionRegistry,
+    blocked_sessions: &BlockedSessions,
     target: TargetSession,
     proto_id: ProtocolId,
-    mut data: Bytes,
+    data: Bytes,
 ) -> Option<ServiceTask> {
     let mut reservations = Vec::new();
-    let mut blocked = Vec::new();
     for context in resolve_target_sessions(sessions, target) {
         match context.reserve_pending_data(data.len()) {
             PendingDataReservation::Reserved => {
                 reservations.push(PendingDataGuard::new(context.as_ref().clone(), data.len()));
             }
-            PendingDataReservation::LimitReached => blocked.push(context.as_ref().clone()),
+            PendingDataReservation::LimitReached => {
+                // Record and wake the service immediately, independent of the
+                // bounded data task queue, so `WouldBlock` or cancellation
+                // cannot lose the close notification.
+                blocked_sessions.push(context.as_ref().clone());
+            }
             PendingDataReservation::Closed => {}
         }
     }
     if reservations.is_empty() {
-        // There is no target whose budget accounts for this allocation. A
-        // blocked-only task still has to notify the service, but must not keep
-        // the caller's payload alive while waiting in the service queue.
-        data = Bytes::new();
-    }
-
-    if reservations.is_empty() && blocked.is_empty() {
         return None;
     }
 
@@ -79,7 +141,6 @@ fn protocol_message_task(
         proto_id,
         data,
         reservations,
-        blocked,
     })
 }
 
@@ -89,6 +150,7 @@ pub struct ServiceControl {
     pub(crate) task_sender: mpsc::Sender<ServiceTask>,
     closed: Arc<AtomicBool>,
     sessions: SessionRegistry,
+    blocked_sessions: BlockedSessions,
 }
 
 impl ServiceControl {
@@ -98,7 +160,12 @@ impl ServiceControl {
             task_sender,
             closed,
             sessions: Arc::new(RwLock::new(IntMap::default())),
+            blocked_sessions: BlockedSessions::default(),
         }
+    }
+
+    pub(crate) fn blocked_sessions(&self) -> BlockedSessions {
+        self.blocked_sessions.clone()
     }
 
     /// Send raw event
@@ -200,7 +267,13 @@ impl ServiceControl {
         if self.closed.load(Ordering::SeqCst) {
             return Err(SendErrorKind::BrokenPipe);
         }
-        match protocol_message_task(&self.sessions, target, proto_id, data) {
+        match protocol_message_task(
+            &self.sessions,
+            &self.blocked_sessions,
+            target,
+            proto_id,
+            data,
+        ) {
             Some(task) => self.send(task),
             None => Ok(()),
         }
@@ -217,7 +290,13 @@ impl ServiceControl {
         if self.closed.load(Ordering::SeqCst) {
             return Err(SendErrorKind::BrokenPipe);
         }
-        match protocol_message_task(&self.sessions, target, proto_id, data) {
+        match protocol_message_task(
+            &self.sessions,
+            &self.blocked_sessions,
+            target,
+            proto_id,
+            data,
+        ) {
             Some(task) => self.quick_send(task),
             None => Ok(()),
         }
@@ -336,6 +415,7 @@ impl From<ServiceControl> for ServiceAsyncControl {
             task_sender: control.task_sender,
             closed: control.closed,
             sessions: control.sessions,
+            blocked_sessions: control.blocked_sessions,
         }
     }
 }
@@ -346,6 +426,7 @@ impl From<ServiceAsyncControl> for ServiceControl {
             task_sender: control.task_sender,
             closed: control.closed,
             sessions: control.sessions,
+            blocked_sessions: control.blocked_sessions,
         }
     }
 }
@@ -368,6 +449,7 @@ pub struct ServiceAsyncControl {
     task_sender: mpsc::Sender<ServiceTask>,
     closed: Arc<AtomicBool>,
     sessions: SessionRegistry,
+    blocked_sessions: BlockedSessions,
 }
 
 impl ServiceAsyncControl {
@@ -471,7 +553,13 @@ impl ServiceAsyncControl {
         if self.closed.load(Ordering::SeqCst) {
             return Err(SendErrorKind::BrokenPipe);
         }
-        match protocol_message_task(&self.sessions, target, proto_id, data) {
+        match protocol_message_task(
+            &self.sessions,
+            &self.blocked_sessions,
+            target,
+            proto_id,
+            data,
+        ) {
             Some(task) => self.send(task).await,
             None => Ok(()),
         }
@@ -488,7 +576,13 @@ impl ServiceAsyncControl {
         if self.closed.load(Ordering::SeqCst) {
             return Err(SendErrorKind::BrokenPipe);
         }
-        match protocol_message_task(&self.sessions, target, proto_id, data) {
+        match protocol_message_task(
+            &self.sessions,
+            &self.blocked_sessions,
+            target,
+            proto_id,
+            data,
+        ) {
             Some(task) => self.quick_send(task).await,
             None => Ok(()),
         }
@@ -505,7 +599,6 @@ impl ServiceAsyncControl {
             proto_id,
             data,
             reservations: vec![guard],
-            blocked: Vec::new(),
         };
         if quick {
             self.quick_send(task).await
@@ -514,17 +607,19 @@ impl ServiceAsyncControl {
         }
     }
 
-    pub(crate) async fn report_session_blocked(
+    pub(crate) fn report_session_blocked(
         &self,
         session_context: crate::context::SessionContext,
-        quick: bool,
     ) -> Result {
-        let task = ServiceTask::SessionBlocked { session_context };
-        if quick {
-            self.quick_send(task).await
-        } else {
-            self.send(task).await
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(SendErrorKind::BrokenPipe);
         }
+        self.blocked_sessions.push(session_context);
+        Ok(())
+    }
+
+    pub(crate) fn blocked_sessions(&self) -> BlockedSessions {
+        self.blocked_sessions.clone()
     }
 
     pub(crate) fn register_session(&self, context: Arc<SessionContext>) {
@@ -703,6 +798,7 @@ mod tests {
     async fn limit_breach_does_not_queue_an_unreserved_payload() {
         let (task_sender, mut task_receiver) = mpsc::channel(4);
         let control = ServiceControl::new(task_sender, Arc::new(AtomicBool::new(false)));
+        let blocked = control.blocked_sessions();
         let async_control: ServiceAsyncControl = control.clone().into();
         let session = session(1, 4);
         async_control.register_session(session.clone());
@@ -721,20 +817,102 @@ mod tests {
         assert!(session.closed());
         assert_eq!(session.pending_data_size(), 4);
         let (_, reserved_task) = task_receiver.next().await.unwrap();
-        let (_, blocked_task) = task_receiver.next().await.unwrap();
-        assert!(matches!(
-            &blocked_task,
-            ServiceTask::ProtocolMessage {
-                data,
-                reservations,
-                blocked,
-                ..
-            } if data.is_empty() && reservations.is_empty() && blocked.len() == 1
-        ));
+        assert!(
+            task_receiver.try_next().is_err(),
+            "limit-breach only send must not queue an unreserved payload on the data queue"
+        );
+        assert_eq!(blocked.try_pop().map(|ctx| ctx.id), Some(session.id));
 
         drop(reserved_task);
-        drop(blocked_task);
         assert_eq!(session.pending_data_size(), 0);
+    }
+
+    /// Regression for full service queue during a pre-queue budget breach:
+    /// even when `send(task)` fails with `WouldBlock` and drops the task (and
+    /// a subsequent retry sees `PendingDataReservation::Closed`), the close
+    /// notification is preserved in `BlockedSessions` and wakes the service
+    /// independently of the data queue.
+    #[tokio::test]
+    async fn full_queue_limit_breach_still_notifies_and_wakes_service_on_retry() {
+        use std::sync::atomic::AtomicBool;
+
+        struct FlagWaker(AtomicBool);
+        impl futures::task::ArcWake for FlagWaker {
+            fn wake_by_ref(arc_self: &Arc<Self>) {
+                arc_self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let (task_sender, mut task_receiver) = mpsc::channel(0);
+        let control = ServiceControl::new(task_sender, Arc::new(AtomicBool::new(false)));
+        let blocked = control.blocked_sessions();
+        let async_control: ServiceAsyncControl = control.clone().into();
+        let over_budget = session(1, 4);
+        let healthy = session(2, 16);
+        async_control.register_session(over_budget.clone());
+        async_control.register_session(healthy.clone());
+
+        // Park a service-side waiter on `blocked.next()` before the breach.
+        let woken = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let waker = futures::task::waker_ref(&woken);
+        let mut cx = Context::from_waker(&waker);
+        let mut blocked_next = Box::pin(blocked.next());
+        assert!(blocked_next.as_mut().poll(&mut cx).is_pending());
+
+        // Fill the zero-capacity task queue with 4 bytes for session 1 (saturates both
+        // the task queue and session 1's 4-byte budget).
+        control
+            .send_message_to(
+                over_budget.id,
+                ProtocolId::new(1),
+                Bytes::from_static(b"1234"),
+            )
+            .unwrap();
+        assert_eq!(over_budget.pending_data_size(), 4);
+
+        // Broadcast 5 bytes to All: session 1 breaches its budget (LimitReached),
+        // session 2 reserves 5 bytes, and `send(task)` returns WouldBlock because
+        // the task queue is full, dropping the task.
+        let err = control
+            .filter_broadcast(
+                TargetSession::All,
+                ProtocolId::new(1),
+                Bytes::from_static(b"12345"),
+            )
+            .unwrap_err();
+        assert!(matches!(err, SendErrorKind::WouldBlock));
+        assert!(over_budget.closed());
+        // Session 2's dropped reservation must be released exactly back to 0.
+        assert_eq!(healthy.pending_data_size(), 0);
+        assert_eq!(over_budget.pending_data_size(), 4);
+
+        // Drain the full task queue and retry sending to session 1 (which now
+        // hits PendingDataReservation::Closed).
+        let (_, queued) = task_receiver.next().await.unwrap();
+        control
+            .send_message_to(
+                over_budget.id,
+                ProtocolId::new(1),
+                Bytes::from_static(b"retry"),
+            )
+            .unwrap();
+
+        // The service waiter must have been woken independently of the data queue
+        // and must still receive session 1's close notification.
+        assert!(
+            woken.0.load(Ordering::SeqCst),
+            "budget breach must wake service blocked-session waiter even when data queue is full"
+        );
+        let notified = match blocked_next.as_mut().poll(&mut cx) {
+            Poll::Ready(ctx) => ctx,
+            Poll::Pending => panic!("blocked session notification was lost"),
+        };
+        assert_eq!(notified.id, over_budget.id);
+
+        // Dropping the originally queued task returns session 1's counter to exact 0.
+        drop(queued);
+        assert_eq!(over_budget.pending_data_size(), 0);
+        assert_eq!(healthy.pending_data_size(), 0);
     }
 
     #[tokio::test]

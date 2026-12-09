@@ -150,6 +150,8 @@ struct InnerService<K> {
     service_context: ServiceContext,
     /// External event receiver
     service_task_receiver: priority_mpsc::Receiver<ServiceTask>,
+    /// Queue-independent close notifications for sessions that exceeded send_buffer_size
+    blocked_sessions: control::BlockedSessions,
 
     shutdown: Arc<AtomicBool>,
 
@@ -202,6 +204,7 @@ where
         };
 
         let service_context = ServiceContext::new(task_sender, shutdown.clone());
+        let blocked_sessions = service_context.control().blocked_sessions();
 
         // QUIC endpoint is built up-front (binding nothing) so that listen /
         // dial calls can clone it. Each `(HandshakeType, quic_config)`
@@ -278,6 +281,7 @@ where
                 service_context,
                 config,
                 service_task_receiver: task_receiver,
+                blocked_sessions,
                 shutdown,
                 wait_handle: Vec::new(),
             }),
@@ -808,12 +812,7 @@ where
         priority: Priority,
         data: Bytes,
         reservations: Vec<PendingDataGuard>,
-        blocked: Vec<SessionContext>,
     ) {
-        for context in blocked {
-            self.handle_blocked_session(context).await;
-        }
-
         if reservations.is_empty() {
             return;
         }
@@ -1592,13 +1591,9 @@ where
                 proto_id,
                 data,
                 reservations,
-                blocked,
             } => {
-                self.handle_message(proto_id, priority, data, reservations, blocked)
+                self.handle_message(proto_id, priority, data, reservations)
                     .await;
-            }
-            ServiceTask::SessionBlocked { session_context } => {
-                self.handle_blocked_session(session_context).await;
             }
             ServiceTask::Dial { address, target } => {
                 if !(self.dial_protocols.contains_key(&address)
@@ -1811,6 +1806,9 @@ where
             #[cfg(not(target_family = "wasm"))]
             self.try_update_listens().await;
             tokio::select! {
+                blocked_context = self.blocked_sessions.next() => {
+                    self.handle_blocked_session(blocked_context).await
+                },
                 Some(event) = self.session_event_receiver.next() => {
                     self.handle_session_event(event).await
                 },

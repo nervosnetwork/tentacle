@@ -177,7 +177,9 @@ impl SessionContext {
         }
     }
 
-    // Decrease when data sent to underlying Yamux Stream
+    /// Release reserved pending bytes (used by [`PendingDataGuard`] across both
+    /// Yamux and QUIC sessions whenever a queued message is sent, discarded,
+    /// cancelled, or dropped on close).
     pub(crate) fn decr_pending_data_size(&self, data_size: usize) {
         self.pending_data_size
             .fetch_sub(data_size, Ordering::AcqRel);
@@ -527,12 +529,10 @@ impl ProtocolContextMutRef<'_> {
                     .send_reserved_message_to(guard, self.proto_id(), data, quick)
                     .await
             }
-            PendingDataReservation::LimitReached => {
-                self.inner
-                    .control()
-                    .report_session_blocked(self.session.clone(), quick)
-                    .await
-            }
+            PendingDataReservation::LimitReached => self
+                .inner
+                .control()
+                .report_session_blocked(self.session.clone()),
             PendingDataReservation::Closed => {
                 // Keep closed-session sends cancellation-safe. Returning a
                 // ready future here lets a protocol callback that repeatedly
@@ -685,6 +685,12 @@ mod pending_data_tests {
             ServiceTask::ProtocolMessage { reservations, .. } if reservations.len() == 1
         ));
 
+        let blocked = protocol_context
+            .as_mut(&session)
+            .inner
+            .control()
+            .blocked_sessions();
+
         protocol_context
             .as_mut(&session)
             .send_message(Bytes::from_static(b"5"))
@@ -692,10 +698,12 @@ mod pending_data_tests {
             .unwrap();
         assert!(session.closed());
         assert_eq!(session.pending_data_size(), 4);
-        assert!(matches!(
-            task_receiver.next().await,
-            Some((_, ServiceTask::SessionBlocked { .. }))
-        ));
+        assert_eq!(
+            blocked.try_pop().map(|ctx| ctx.id),
+            Some(session.id),
+            "blocked session must be reported via queue-independent blocked_sessions"
+        );
+        assert!(task_receiver.try_next().is_err());
         drop(queued);
         assert_eq!(session.pending_data_size(), 0);
     }
