@@ -1819,6 +1819,16 @@ where
     pub async fn run(&mut self) {
         loop {
             if self.listens.is_empty() && self.state.is_shutdown() && self.sessions.is_empty() {
+                // Before declaring the service idle, process any work already
+                // queued in `service_task_receiver` (for example a `raw_session`
+                // enqueued via `ServiceControl` before `Service::run` started).
+                // Skip this once explicit shutdown (`State::PreShutdown`) has begun.
+                if !matches!(self.state, State::PreShutdown) {
+                    if let Ok(Some((priority, task))) = self.service_task_receiver.try_next() {
+                        self.handle_service_task(task, priority).await;
+                        continue;
+                    }
+                }
                 debug!("shutdown because all state is empty head");
                 self.shutdown.store(true, Ordering::SeqCst);
                 self.wait_handle_poll().await;
