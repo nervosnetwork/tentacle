@@ -37,6 +37,44 @@ impl<T> PriorityBuffer<T> {
         self.normal_buffer.push_back(item)
     }
 
+    pub fn push_high_and_try_send(&mut self, item: T) -> SendResult {
+        if self.high_buffer.is_empty() {
+            match self.sender.try_quick_send(item) {
+                Ok(()) => return SendResult::Ok,
+                Err(e) => {
+                    if e.is_full() {
+                        self.high_buffer.push_back(e.into_inner());
+                        return SendResult::Pending;
+                    } else {
+                        self.clear();
+                        return SendResult::Disconnect;
+                    }
+                }
+            }
+        }
+        self.high_buffer.push_back(item);
+        SendResult::Pending
+    }
+
+    pub fn push_normal_and_try_send(&mut self, item: T) -> SendResult {
+        if self.high_buffer.is_empty() && self.normal_buffer.is_empty() {
+            match self.sender.try_send(item) {
+                Ok(()) => return SendResult::Ok,
+                Err(e) => {
+                    if e.is_full() {
+                        self.normal_buffer.push_back(e.into_inner());
+                        return SendResult::Pending;
+                    } else {
+                        self.clear();
+                        return SendResult::Disconnect;
+                    }
+                }
+            }
+        }
+        self.normal_buffer.push_back(item);
+        SendResult::Pending
+    }
+
     pub fn len(&self) -> usize {
         self.high_buffer.len() + self.normal_buffer.len()
     }
@@ -56,11 +94,12 @@ impl<T> PriorityBuffer<T> {
 
     pub fn try_send(&mut self, cx: &mut Context) -> SendResult {
         while let Some(event) = self.high_buffer.pop_front() {
-            match self.sender.poll_ready(cx) {
+            match self.sender.poll_quick_ready(cx) {
                 Poll::Ready(Ok(())) => {
                     if let Err(e) = self.sender.try_quick_send(event) {
                         if e.is_full() {
                             self.high_buffer.push_front(e.into_inner());
+                            let _ignore = self.sender.poll_quick_ready(cx);
                             return SendResult::Pending;
                         } else {
                             self.clear();
@@ -84,6 +123,7 @@ impl<T> PriorityBuffer<T> {
                     if let Err(e) = self.sender.try_send(event) {
                         if e.is_full() {
                             self.normal_buffer.push_front(e.into_inner());
+                            let _ignore = self.sender.poll_ready(cx);
                             return SendResult::Pending;
                         } else {
                             self.clear();
@@ -128,6 +168,29 @@ impl<T> Buffer<T> {
         self.buffer.push_back(item)
     }
 
+    pub fn push_and_try_send(&mut self, item: T) -> SendResult {
+        if self.buffer.is_empty() {
+            match self.sender.try_send(item) {
+                Ok(()) => return SendResult::Ok,
+                Err(e) => {
+                    if e.is_full() {
+                        self.buffer.push_back(e.into_inner());
+                        return SendResult::Pending;
+                    } else {
+                        self.clear();
+                        return SendResult::Disconnect;
+                    }
+                }
+            }
+        }
+        self.buffer.push_back(item);
+        SendResult::Pending
+    }
+
+    pub fn close_channel(&mut self) {
+        self.sender.close_channel();
+    }
+
     pub fn len(&self) -> usize {
         self.buffer.len()
     }
@@ -149,6 +212,7 @@ impl<T> Buffer<T> {
                     if let Err(e) = self.sender.try_send(event) {
                         if e.is_full() {
                             self.buffer.push_front(e.into_inner());
+                            let _ignore = self.sender.poll_ready(cx);
                             return SendResult::Pending;
                         } else {
                             self.clear();
@@ -244,24 +308,20 @@ mod test {
         block_on(poll_fn(send_2));
 
         assert!(buffer.high_buffer.is_empty());
-        assert_eq!(buffer.normal_buffer, VecDeque::from(vec![5, 6]));
+        // With independent high/normal capacity, draining high_buffer allows
+        // normal_buffer to enqueue into its own lane while receiver still
+        // yields high-priority items (3, 4) before normal-priority items (5, 6).
+        assert!(buffer.normal_buffer.is_empty());
 
         let res: Vec<_> = block_on(async {
             let v1 = rx.next().await.unwrap().1;
             let v2 = rx.next().await.unwrap().1;
-            vec![v1, v2]
+            let v3 = rx.next().await.unwrap().1;
+            let v4 = rx.next().await.unwrap().1;
+            vec![v1, v2, v3, v4]
         });
 
-        assert_eq!(res, vec![3, 4]);
-
-        let send_3 = |cx: &mut Context<'_>| -> Poll<()> {
-            buffer.try_send(cx);
-            Poll::Ready(())
-        };
-        block_on(poll_fn(send_3));
-
-        assert!(buffer.high_buffer.is_empty());
-        assert!(buffer.normal_buffer.is_empty());
+        assert_eq!(res, vec![3, 4, 5, 6]);
     }
 
     #[test]

@@ -1,17 +1,17 @@
 use bytes::Bytes;
-use futures::prelude::*;
 use std::{
     ops::{Deref, DerefMut},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    task::Context,
     time::Duration,
 };
 
-use crate::channel::QuickSinkExt;
 use crate::{
     ProtocolId, SessionId,
+    buffer::{PriorityBuffer, SendResult},
     channel::{mpsc, mpsc::Priority},
     error::SendErrorKind,
     multiaddr::Multiaddr,
@@ -24,7 +24,7 @@ use crate::{
 };
 
 pub(crate) struct SessionController {
-    pub(crate) sender: mpsc::Sender<SessionEvent>,
+    pub(crate) sender: PriorityBuffer<SessionEvent>,
     pub(crate) inner: Arc<SessionContext>,
 }
 
@@ -34,23 +34,25 @@ impl SessionController {
         inner: Arc<SessionContext>,
     ) -> Self {
         Self {
-            sender: event_sender,
+            sender: PriorityBuffer::new(event_sender),
             inner,
         }
     }
 
-    pub(crate) async fn send(&mut self, priority: Priority, event: SessionEvent) -> Result {
+    pub(crate) fn send(&mut self, priority: Priority, event: SessionEvent) -> SendResult {
         if priority.is_high() {
-            self.sender.quick_send(event).await.map_err(|_err| {
-                // await only return err when channel close
-                SendErrorKind::BrokenPipe
-            })
+            self.sender.push_high_and_try_send(event)
         } else {
-            self.sender.send(event).await.map_err(|_err| {
-                // await only return err when channel close
-                SendErrorKind::BrokenPipe
-            })
+            self.sender.push_normal_and_try_send(event)
         }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.sender.is_empty()
+    }
+
+    pub(crate) fn try_send(&mut self, cx: &mut Context<'_>) -> SendResult {
+        self.sender.try_send(cx)
     }
 }
 
