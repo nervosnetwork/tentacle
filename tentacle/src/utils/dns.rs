@@ -629,7 +629,7 @@ mod test {
                                 _ => {}
                             }
                             if let Ok(wire) = resp.to_vec() {
-                                let _ = server.send_to(&wire, peer).await;
+                                let _ignore = server.send_to(&wire, peer).await;
                             }
                         }
                     }
