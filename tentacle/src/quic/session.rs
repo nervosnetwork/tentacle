@@ -105,7 +105,7 @@ pub(crate) struct QuicSession {
 
     config: SessionConfig,
     timeout: Duration,
-    timeout_generation: u64,
+    idle_timeout: crate::session::IdleTimeoutGuard,
     keep_buffer: bool,
     state: SessionState,
     context: Arc<SessionContext>,
@@ -157,12 +157,10 @@ impl QuicSession {
         // Channel between the session loop and the spawned substream tasks.
         let (proto_event_sender, proto_event_receiver) = mpsc::channel(meta.config.channel_size);
 
-        let timeout_generation = 1;
-        Self::schedule_timeout_check(
+        let idle_timeout = crate::session::IdleTimeoutGuard::new(
             meta.timeout,
             proto_event_sender.clone(),
             future_task_sender.clone(),
-            timeout_generation,
         );
 
         QuicSession {
@@ -171,7 +169,7 @@ impl QuicSession {
             protocol_configs_by_id: meta.protocol_configs_by_id,
             config: meta.config,
             timeout: meta.timeout,
-            timeout_generation,
+            idle_timeout,
             context: meta.context,
             service_control: meta.service_control,
             keep_buffer: meta.keep_buffer,
@@ -249,41 +247,6 @@ impl QuicSession {
                 trace!("select procedure send err")
             }
         });
-    }
-
-    fn schedule_timeout_check(
-        timeout: Duration,
-        mut proto_event_sender: mpsc::Sender<ProtocolEvent>,
-        mut future_task_sender: mpsc::Sender<BoxedFutureTask>,
-        generation: u64,
-    ) {
-        // NOTE: A Interval/Delay will block tokio runtime from gracefully shutdown.
-        //       So we spawn it in FutureTaskManager.
-        crate::runtime::spawn(async move {
-            crate::runtime::delay_for(timeout).await;
-            let task = Box::pin(async move {
-                if proto_event_sender
-                    .send(ProtocolEvent::TimeoutCheck(generation))
-                    .await
-                    .is_err()
-                {
-                    trace!("timeout check send err")
-                }
-            });
-            if future_task_sender.send(task).await.is_err() {
-                trace!("timeout check task send err")
-            }
-        });
-    }
-
-    fn schedule_next_timeout_check(&mut self) {
-        self.timeout_generation = self.timeout_generation.wrapping_add(1);
-        Self::schedule_timeout_check(
-            self.timeout,
-            self.proto_event_sender.clone(),
-            self.future_task_sender.clone(),
-            self.timeout_generation,
-        );
     }
 
     /// Open a new substream and run client-side protocol negotiation on it.
@@ -486,13 +449,19 @@ impl QuicSession {
                 version,
             } => {
                 self.open_protocol(cx, proto_name, version, substream);
+                if !self.substreams.is_empty() {
+                    self.idle_timeout.cancel();
+                }
             }
             ProtocolEvent::Close { id, proto_id } => {
                 debug!("session [{}] proto [{}] closed", self.context.id, proto_id);
                 if self.substreams.remove(&id).is_some() {
                     self.proto_streams.remove(&proto_id);
                     if self.substreams.is_empty() {
-                        self.schedule_next_timeout_check();
+                        self.idle_timeout.schedule_next(
+                            self.proto_event_sender.clone(),
+                            self.future_task_sender.clone(),
+                        );
                     }
                 }
             }
@@ -518,7 +487,7 @@ impl QuicSession {
                 )
             }
             ProtocolEvent::TimeoutCheck(generation) => {
-                if generation != self.timeout_generation {
+                if generation != self.idle_timeout.generation() {
                     return;
                 }
 
