@@ -403,11 +403,11 @@ impl StreamHandle {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<usize>> {
+        self.readable_wake = None;
         if self.check_self_state()? {
             return Poll::Ready(Ok(0));
         }
 
-        self.readable_wake = Some(cx.waker().clone());
         if let Err(Error::UnexpectedFlag | Error::RecvWindowExceeded | Error::InvalidMsgType) =
             self.recv_frames(cx)
         {
@@ -421,6 +421,7 @@ impl StreamHandle {
         }
 
         if self.read_buf.is_empty() {
+            self.readable_wake = Some(cx.waker().clone());
             return Poll::Pending;
         }
 
@@ -460,11 +461,11 @@ impl AsyncRead for StreamHandle {
         cx: &mut Context,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        self.readable_wake = None;
         if self.check_self_state()? {
             return Poll::Ready(Ok(()));
         }
 
-        self.readable_wake = Some(cx.waker().clone());
         if let Err(Error::UnexpectedFlag | Error::RecvWindowExceeded | Error::InvalidMsgType) =
             self.recv_frames(cx)
         {
@@ -478,6 +479,7 @@ impl AsyncRead for StreamHandle {
         }
 
         if self.read_buf.is_empty() {
+            self.readable_wake = Some(cx.waker().clone());
             return Poll::Pending;
         }
 
@@ -569,7 +571,21 @@ impl AsyncWrite for StreamHandle {
             // register writer context waker
             // when write buf become empty, it can wake the upper layer to write the message again
             self.writeable_wake = Some(cx.waker().clone());
-            return Poll::Pending;
+            // If no read task is currently waiting on frame_receiver, a write-only stream must
+            // register the writer waker there so a future WindowUpdate can wake this task.
+            // If a read task is already waiting, leave its channel waker intact; the read path
+            // will process WindowUpdate and then wake writeable_wake.
+            if self.readable_wake.is_none() {
+                if let Err(
+                    Error::UnexpectedFlag | Error::RecvWindowExceeded | Error::InvalidMsgType,
+                ) = self.recv_frames(cx)
+                {
+                    self.send_go_away();
+                }
+            }
+            if self.send_window == 0 {
+                return Poll::Pending;
+            }
         }
         // Allow n = 0, send an empty frame to remote
         let n = ::std::cmp::min(self.send_window as usize, buf.len());
@@ -1276,6 +1292,115 @@ mod test {
         });
     }
 
+    // Regression test for write-only streams: when there is no read task parked on
+    // frame_receiver, poll_write must register the writer there while it waits for
+    // WindowUpdate frames. Otherwise a legitimate WindowUpdate can sit queued without
+    // waking the write task, leaving send_window at zero forever.
+    #[test]
+    fn test_window_update_wakes_write_without_read_polling() {
+        let rt = rt();
+        rt.block_on(async {
+            let (mut frame_sender, frame_receiver) = channel(128);
+            let (unbound_sender, _unbound_receiver) = unbounded();
+            let mut stream = StreamHandle::new(
+                1,
+                unbound_sender,
+                frame_receiver,
+                StreamState::Init,
+                INITIAL_STREAM_WINDOW,
+            );
+
+            stream.send_window = 0;
+
+            let write_fw = Arc::new(FlagWaker::default());
+            let write_waker_ref = waker_ref(&write_fw);
+            let mut write_cx = Context::from_waker(&write_waker_ref);
+
+            assert!(
+                Pin::new(&mut stream)
+                    .poll_write(&mut write_cx, b"ping")
+                    .is_pending()
+            );
+
+            let wu = Frame::new_window_update(Flags::default(), 1, 65535);
+            frame_sender.send(wu).await.unwrap();
+
+            assert!(
+                write_fw.woken(),
+                "write-only stream must be woken when WindowUpdate arrives"
+            );
+
+            let r = Pin::new(&mut stream).poll_write(&mut write_cx, b"ping");
+            assert!(
+                matches!(r, Poll::Ready(Ok(4))),
+                "poll_write must succeed after draining the queued WindowUpdate"
+            );
+        });
+    }
+
+    // Regression test for stale readable_wake state: after a read task successfully
+    // consumes data and returns Ready, there is no longer an active reader parked on
+    // frame_receiver. A later write-only WindowUpdate wait must therefore be allowed
+    // to register the writer waker.
+    #[test]
+    fn test_write_only_window_update_after_successful_read() {
+        let rt = rt();
+        rt.block_on(async {
+            let (mut frame_sender, frame_receiver) = channel(128);
+            let (unbound_sender, _unbound_receiver) = unbounded();
+            let mut stream = StreamHandle::new(
+                1,
+                unbound_sender,
+                frame_receiver,
+                StreamState::Init,
+                INITIAL_STREAM_WINDOW,
+            );
+
+            let read_fw = Arc::new(FlagWaker::default());
+            let read_waker_ref = waker_ref(&read_fw);
+            let mut read_cx = Context::from_waker(&read_waker_ref);
+            let mut read_buf = [0u8; 8];
+            let mut rbuf = ReadBuf::new(&mut read_buf);
+
+            assert!(
+                Pin::new(&mut stream)
+                    .poll_read(&mut read_cx, &mut rbuf)
+                    .is_pending()
+            );
+
+            let frame = Frame::new_data(Flags::from(Flag::Syn), 1, BytesMut::from("data"));
+            frame_sender.send(frame).await.unwrap();
+            assert!(read_fw.woken());
+
+            let mut rbuf = ReadBuf::new(&mut read_buf);
+            assert!(
+                Pin::new(&mut stream)
+                    .poll_read(&mut read_cx, &mut rbuf)
+                    .is_ready()
+            );
+            assert_eq!(rbuf.filled(), b"data");
+
+            stream.send_window = 0;
+            let write_fw = Arc::new(FlagWaker::default());
+            let write_waker_ref = waker_ref(&write_fw);
+            let mut write_cx = Context::from_waker(&write_waker_ref);
+
+            assert!(
+                Pin::new(&mut stream)
+                    .poll_write(&mut write_cx, b"ping")
+                    .is_pending()
+            );
+
+            let wu = Frame::new_window_update(Flags::default(), 1, 65535);
+            frame_sender.send(wu).await.unwrap();
+
+            assert!(
+                write_fw.woken(),
+                "stale readable_wake must not prevent write-only WindowUpdate wakeup"
+            );
+        });
+    }
+
     // Verifies that when `poll_write` calls `try_recv_frames()` and intercepts an
     // incoming DATA frame (i.e. the read buffer grows), it proactively wakes the
     // parked read task via `readable_wake`.
@@ -1362,6 +1487,172 @@ mod test {
                 1,
                 "data frame must be in read_buf after try_recv_frames()"
             );
+        });
+    }
+
+    #[test]
+    fn test_ready_eof_and_error_read_or_peek_clear_readable_wake() {
+        let rt = rt();
+        rt.block_on(async {
+            // Case 1: poll_read returns Ready(Ok(())) on remote FIN (EOF) — must
+            // not leave a stale readable_wake behind for a subsequent write-only wait.
+            let (mut frame_sender, frame_receiver) = channel(128);
+            let (unbound_sender, _unbound_receiver) = unbounded();
+            let mut stream = StreamHandle::new(
+                1,
+                unbound_sender,
+                frame_receiver,
+                StreamState::Init,
+                INITIAL_STREAM_WINDOW,
+            );
+            let read_fw = Arc::new(FlagWaker::default());
+            let read_waker_ref = waker_ref(&read_fw);
+            let mut read_cx = Context::from_waker(&read_waker_ref);
+
+            // First park a read, then send FIN so the next poll_read returns EOF.
+            let mut buf = [0u8; 8];
+            let mut rbuf = ReadBuf::new(&mut buf);
+            assert!(
+                Pin::new(&mut stream)
+                    .poll_read(&mut read_cx, &mut rbuf)
+                    .is_pending()
+            );
+            assert!(stream.readable_wake.is_some());
+
+            frame_sender
+                .send(Frame::new_window_update(Flags::from(Flag::Fin), 1, 0))
+                .await
+                .unwrap();
+            let mut rbuf = ReadBuf::new(&mut buf);
+            assert!(matches!(
+                Pin::new(&mut stream).poll_read(&mut read_cx, &mut rbuf),
+                Poll::Ready(Ok(()))
+            ));
+            assert!(
+                stream.readable_wake.is_none(),
+                "EOF read exit must clear readable_wake"
+            );
+
+            // Case 2: poll_peek returning Ready(Ok(n)) clears readable_wake and
+            // allows a subsequent write-only task to register for WindowUpdate.
+            let (mut frame_sender_peek, frame_receiver_peek) = channel(128);
+            let (unbound_sender_peek, _unbound_receiver_peek) = unbounded();
+            let mut stream_peek = StreamHandle::new(
+                3,
+                unbound_sender_peek,
+                frame_receiver_peek,
+                StreamState::Init,
+                INITIAL_STREAM_WINDOW,
+            );
+            let mut rbuf_peek = ReadBuf::new(&mut buf);
+            assert!(
+                stream_peek
+                    .poll_peek(&mut read_cx, &mut rbuf_peek)
+                    .is_pending()
+            );
+            assert!(stream_peek.readable_wake.is_some());
+            frame_sender_peek
+                .send(Frame::new_data(Flags::default(), 3, BytesMut::from("hi")))
+                .await
+                .unwrap();
+            let mut rbuf_peek = ReadBuf::new(&mut buf);
+            assert!(matches!(
+                stream_peek.poll_peek(&mut read_cx, &mut rbuf_peek),
+                Poll::Ready(Ok(2))
+            ));
+            assert!(stream_peek.readable_wake.is_none());
+            stream_peek.send_window = 0;
+            let write_fw = Arc::new(FlagWaker::default());
+            let write_waker_ref = waker_ref(&write_fw);
+            let mut write_cx = Context::from_waker(&write_waker_ref);
+            assert!(
+                Pin::new(&mut stream_peek)
+                    .poll_write(&mut write_cx, b"ping")
+                    .is_pending()
+            );
+            frame_sender_peek
+                .send(Frame::new_window_update(Flags::default(), 3, 65535))
+                .await
+                .unwrap();
+            assert!(
+                write_fw.woken(),
+                "write-only wakeup after peek must not be blocked by stale readable_wake"
+            );
+
+            // Case 3: poll_peek returning Ready(Err(InvalidData)) must also clear readable_wake.
+            let (mut frame_sender2, frame_receiver2) = channel(128);
+            let (unbound_sender2, _unbound_receiver2) = unbounded();
+            let mut stream2 = StreamHandle::new(
+                2,
+                unbound_sender2,
+                frame_receiver2,
+                StreamState::Init,
+                INITIAL_STREAM_WINDOW,
+            );
+            stream2.recv_window = 1;
+            let mut rbuf2 = ReadBuf::new(&mut buf);
+            assert!(stream2.poll_peek(&mut read_cx, &mut rbuf2).is_pending());
+            assert!(stream2.readable_wake.is_some());
+            frame_sender2
+                .send(Frame::new_data(
+                    Flags::default(),
+                    2,
+                    BytesMut::from("too big"),
+                ))
+                .await
+                .unwrap();
+            let mut rbuf2 = ReadBuf::new(&mut buf);
+            assert!(matches!(
+                stream2.poll_peek(&mut read_cx, &mut rbuf2),
+                Poll::Ready(Err(e)) if e.kind() == ErrorKind::InvalidData
+            ));
+            assert!(
+                stream2.readable_wake.is_none(),
+                "InvalidData peek exit must clear readable_wake"
+            );
+        });
+    }
+
+    #[test]
+    fn test_dropped_pending_read_future_then_write_only_wakes_on_window_update() {
+        let rt = rt();
+        rt.block_on(async {
+            let (mut frame_sender, frame_receiver) = channel(128);
+            let (unbound_sender, _unbound_receiver) = unbounded();
+            let mut stream = StreamHandle::new(
+                1,
+                unbound_sender,
+                frame_receiver,
+                StreamState::Init,
+                INITIAL_STREAM_WINDOW,
+            );
+
+            // Poll a read future to Pending and then drop it without receiving any data.
+            {
+                let mut buf = [0u8; 8];
+                let read_res = tokio::time::timeout(
+                    std::time::Duration::from_millis(10),
+                    stream.read(&mut buf),
+                )
+                .await;
+                assert!(read_res.is_err(), "read future should have stayed pending");
+            }
+
+            // Continue with writes only after the read future has been dropped.
+            stream.send_window = 0;
+            let sender_task = tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                frame_sender
+                    .send(Frame::new_window_update(Flags::default(), 1, 65535))
+                    .await
+                    .unwrap();
+            });
+
+            tokio::time::timeout(std::time::Duration::from_secs(2), stream.write_all(b"ping"))
+                .await
+                .expect("write-only path stalled after dropping pending read future")
+                .expect("write_all should succeed after WindowUpdate");
+            sender_task.await.unwrap();
         });
     }
 }
