@@ -17,7 +17,7 @@ impl ServiceHandle for SessionOpenObserver {
     async fn handle_event(&mut self, _context: &mut ServiceContext, event: ServiceEvent) {
         if matches!(event, ServiceEvent::SessionOpen { .. }) {
             if let Some(sender) = self.0.take() {
-                let _ = sender.send(());
+                let _ignore = sender.send(());
             }
         }
     }
