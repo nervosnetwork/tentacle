@@ -171,10 +171,13 @@ impl HandshakeCapacity {
         )))
     }
 
-    /// Slots not currently occupied by a pending handshake.
+    /// Slots not currently occupied by an in-flight handshake or a completed
+    /// handshake waiting for `on_handshake` delivery to finish.
     ///
-    /// Useful as a health metric: a listener sitting at zero is being kept
-    /// busy by peers that do not finish their handshakes.
+    /// Useful as a health metric: a listener sitting at zero is either being
+    /// kept busy by peers that do not finish their handshakes, or is
+    /// backpressured locally while `on_handshake` waits to deliver completed
+    /// connections.
     pub fn available(&self) -> usize {
         self.0.available_permits()
     }
@@ -289,10 +292,7 @@ impl QuicListener {
             capacity.permits(),
             deadline,
             Self::handshake,
-            move |result| {
-                let on_handshake = on_handshake.clone();
-                async move { on_handshake(result).await.is_continue() }
-            },
+            on_handshake,
             quinn::Incoming::refuse,
         )
         .await

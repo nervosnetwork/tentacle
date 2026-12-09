@@ -1,6 +1,6 @@
 //! Bounded inbound handshake scheduling, shared by the service listen paths.
 
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{future::Future, ops::ControlFlow, sync::Arc, time::Duration};
 
 use futures::{Stream, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use tokio::sync::Semaphore;
@@ -23,16 +23,16 @@ pub(crate) async fn drive<I, T, S, H, F, D, G, R>(
     H: FnMut(I) -> F,
     F: Future<Output = Result<T, QuicErrorKind>> + Send + 'static,
     D: Fn(Result<T, QuicErrorKind>) -> G + Clone + Send + 'static,
-    G: Future<Output = bool> + Send + 'static,
+    G: Future<Output = ControlFlow<()>> + Send + 'static,
     R: FnMut(I),
 {
     futures::pin_mut!(incoming);
-    let mut pending = FuturesUnordered::<BoxFuture<'static, bool>>::new();
+    let mut pending = FuturesUnordered::<BoxFuture<'static, ControlFlow<()>>>::new();
     loop {
         tokio::select! {
             completed = pending.next(), if !pending.is_empty() => {
                 // A closed result receiver means the service has shut down.
-                if completed == Some(false) {
+                if matches!(completed, Some(ControlFlow::Break(()))) {
                     return;
                 }
             }
@@ -51,9 +51,9 @@ pub(crate) async fn drive<I, T, S, H, F, D, G, R>(
                     // Delivery is part of the bounded job. A slow consumer must
                     // not create an unbounded queue of completed connections or
                     // prevent other jobs' handshake timers from being polled.
-                    let keep_running = deliver(result).await;
+                    let flow = deliver(result).await;
                     drop(permit);
-                    keep_running
+                    flow
                 }));
             }
         }
@@ -101,7 +101,11 @@ mod tests {
                         if block_delivery {
                             futures::future::pending::<()>().await;
                         }
-                        receiver_open
+                        if receiver_open {
+                            ControlFlow::Continue(())
+                        } else {
+                            ControlFlow::Break(())
+                        }
                     }
                 },
                 move |_| {
