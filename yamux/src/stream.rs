@@ -11,6 +11,10 @@ use futures::{
 use std::{
     io,
     pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
 };
 
@@ -25,11 +29,139 @@ use crate::{
     frame::{Flag, Flags, Frame, Type},
 };
 
+/// Shared outbound byte-budget backpressure between a `Session` and its
+/// `StreamHandle`s.
+///
+/// Bounding `StreamHandle::poll_write` by total queued `Local` `Data` bytes
+/// across `event_receiver` and `write_pending_frames` prevents a remote peer
+/// from inflating `send_window` (via huge `WindowUpdate` frames) to bypass
+/// host send-buffer limits while never pausing `Session::recv_frames`.
+#[derive(Debug)]
+pub(crate) struct WriteBackpressure {
+    max_bytes: usize,
+    pending_bytes: AtomicUsize,
+    closed: AtomicBool,
+    waiters: Mutex<Vec<Waker>>,
+}
+
+impl WriteBackpressure {
+    pub(crate) fn new(max_bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max_bytes,
+            pending_bytes: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+            waiters: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub(crate) fn try_acquire(
+        self: &Arc<Self>,
+        cost: usize,
+        cx: &Context<'_>,
+    ) -> Option<WriteBudgetToken> {
+        if self.closed.load(Ordering::Acquire) {
+            return Some(WriteBudgetToken {
+                backpressure: Arc::clone(self),
+                bytes: 0,
+            });
+        }
+        if self.try_reserve(cost) {
+            return Some(WriteBudgetToken {
+                backpressure: Arc::clone(self),
+                bytes: cost,
+            });
+        }
+
+        let mut waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        if self.closed.load(Ordering::Acquire) {
+            return Some(WriteBudgetToken {
+                backpressure: Arc::clone(self),
+                bytes: 0,
+            });
+        }
+        if self.try_reserve(cost) {
+            return Some(WriteBudgetToken {
+                backpressure: Arc::clone(self),
+                bytes: cost,
+            });
+        }
+        if !waiters.iter().any(|w| w.will_wake(cx.waker())) {
+            waiters.push(cx.waker().clone());
+        }
+        None
+    }
+
+    fn try_reserve(&self, cost: usize) -> bool {
+        let mut current = self.pending_bytes.load(Ordering::Acquire);
+        loop {
+            // Allow admitting a frame whenever current backlog is strictly below
+            // `max_bytes` so a single large frame never deadlocks an empty queue.
+            if current >= self.max_bytes {
+                return false;
+            }
+            let next = current.saturating_add(cost);
+            match self.pending_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let prev = self.pending_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        let now = prev.saturating_sub(bytes);
+        if now < self.max_bytes {
+            self.wake_all();
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.wake_all();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_bytes(&self) -> usize {
+        self.pending_bytes.load(Ordering::Acquire)
+    }
+
+    fn wake_all(&self) {
+        let wakers = {
+            let mut waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *waiters)
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct WriteBudgetToken {
+    backpressure: Arc<WriteBackpressure>,
+    bytes: usize,
+}
+
+impl Drop for WriteBudgetToken {
+    fn drop(&mut self) {
+        self.backpressure.release(self.bytes);
+    }
+}
+
 /// The substream
 #[derive(Debug)]
 pub struct StreamHandle {
     id: StreamId,
     state: StreamState,
+    is_inbound: bool,
 
     max_recv_window: u32,
     pub(crate) recv_window: u32,
@@ -38,6 +170,9 @@ pub struct StreamHandle {
 
     // Send stream event to parent session
     unbound_event_sender: UnboundedSender<StreamEvent>,
+
+    // Shared outbound write backpressure with parent session
+    write_backpressure: Arc<WriteBackpressure>,
 
     // Receive frame of current stream from parent session
     // (if the sender closed means session closed the stream should close too)
@@ -52,6 +187,7 @@ pub struct StreamHandle {
 
 impl StreamHandle {
     // Create a StreamHandle from session
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(
         id: StreamId,
         unbound_event_sender: UnboundedSender<StreamEvent>,
@@ -59,15 +195,38 @@ impl StreamHandle {
         state: StreamState,
         max_window_size: u32,
     ) -> StreamHandle {
+        let default_cap = (max_window_size as usize)
+            .saturating_mul(4)
+            .max(4 * 1024 * 1024);
+        Self::new_with_backpressure(
+            id,
+            unbound_event_sender,
+            frame_receiver,
+            state,
+            max_window_size,
+            WriteBackpressure::new(default_cap),
+        )
+    }
+
+    pub(crate) fn new_with_backpressure(
+        id: StreamId,
+        unbound_event_sender: UnboundedSender<StreamEvent>,
+        frame_receiver: Receiver<Frame>,
+        state: StreamState,
+        max_window_size: u32,
+        write_backpressure: Arc<WriteBackpressure>,
+    ) -> StreamHandle {
         assert!(state == StreamState::Init || state == StreamState::SynReceived);
         StreamHandle {
             id,
             state,
+            is_inbound: state == StreamState::SynReceived,
             max_recv_window: max_window_size,
             recv_window: INITIAL_STREAM_WINDOW,
             send_window: INITIAL_STREAM_WINDOW,
             read_buf: Vec::new(),
             unbound_event_sender,
+            write_backpressure,
             frame_receiver,
             writeable_wake: None,
             readable_wake: None,
@@ -97,12 +256,13 @@ impl StreamHandle {
             | StreamState::SynReceived
             | StreamState::Established
             | StreamState::Init => {
+                let inbound_reply = self.is_inbound;
                 self.state = StreamState::LocalClosing;
-                self.send_close()?;
+                self.send_close(inbound_reply)?;
             }
             StreamState::RemoteClosing => {
                 self.state = StreamState::Closed;
-                self.send_close()?;
+                self.send_close(true)?;
                 let event = StreamEvent::Closed(self.id);
                 self.unbound_send_event(event)?;
             }
@@ -134,19 +294,22 @@ impl StreamHandle {
     }
 
     #[inline]
-    fn unbound_send_frame(&mut self, frame: Frame) -> Result<(), Error> {
+    fn unbound_send_frame(&mut self, frame: Frame, inbound_reply: bool) -> Result<(), Error> {
         trace!(
             "stream-handle({}) send_frame ty={:?}, size={}",
             self.id,
             frame.ty(),
             frame.size()
         );
-        let event = StreamEvent::Frame(frame);
+        let event = if inbound_reply {
+            StreamEvent::InboundReply(frame)
+        } else {
+            StreamEvent::Frame(frame)
+        };
         self.unbound_send_event(event)
     }
 
-    // Send a window update
-    pub(crate) fn send_window_update(&mut self) -> Result<(), Error> {
+    pub(crate) fn build_window_update_frame(&mut self) -> Option<Frame> {
         let buf_len = self.read_buf.iter().map(|b| b.len()).sum::<usize>() as u32;
         // `buf_len + recv_window` should never exceed `max_recv_window`, but use
         // saturating arithmetic so that a broken invariant degrades into a
@@ -160,7 +323,7 @@ impl StreamHandle {
         // Check if we can omit the update
         let flags = self.get_flags();
         if delta < (self.max_recv_window / 2) && flags.value() == 0 {
-            return Ok(());
+            return None;
         }
         // Update our window, clamping to the configured maximum as a second
         // line of defense.
@@ -168,23 +331,38 @@ impl StreamHandle {
             .recv_window
             .saturating_add(delta)
             .min(self.max_recv_window);
-        let frame = Frame::new_window_update(flags, self.id, delta);
-        self.unbound_event_sender
-            .unbounded_send(StreamEvent::Frame(frame))
-            .map_err(|_| Error::SessionShutdown)
+        Some(Frame::new_window_update(flags, self.id, delta))
     }
 
-    fn send_data(&mut self, data: &[u8]) -> Result<(), Error> {
+    // Send a window update
+    pub(crate) fn send_window_update(&mut self) -> Result<(), Error> {
+        let was_init = self.state == StreamState::Init;
+        let Some(frame) = self.build_window_update_frame() else {
+            return Ok(());
+        };
+        // Local stream open (`Init -> SynSent`) is locally initiated; all other
+        // window updates (inbound `SynReceived -> Established` ACK and read-driven
+        // receive-window replenishments) are triggered by inbound frames.
+        self.unbound_send_frame(frame, !was_init)
+    }
+
+    fn send_data(&mut self, data: &[u8], token: WriteBudgetToken) -> Result<(), Error> {
         let flags = self.get_flags();
         let frame = Frame::new_data(flags, self.id, BytesMut::from(data));
-        self.unbound_send_frame(frame)
+        trace!(
+            "stream-handle({}) send_data ty={:?}, size={}",
+            self.id,
+            frame.ty(),
+            frame.size()
+        );
+        self.unbound_send_event(StreamEvent::DataFrame(frame, token))
     }
 
-    fn send_close(&mut self) -> Result<(), Error> {
+    fn send_close(&mut self, inbound_reply: bool) -> Result<(), Error> {
         let mut flags = self.get_flags();
         flags.add(Flag::Fin);
         let frame = Frame::new_window_update(flags, self.id, 0);
-        self.unbound_send_frame(frame)
+        self.unbound_send_frame(frame, inbound_reply)
     }
 
     fn process_flags(&mut self, flags: Flags) -> Result<(), Error> {
@@ -573,6 +751,10 @@ impl AsyncWrite for StreamHandle {
         }
         // Allow n = 0, send an empty frame to remote
         let n = ::std::cmp::min(self.send_window as usize, buf.len());
+        let cost = n.saturating_add(std::mem::size_of::<Frame>());
+        let Some(token) = self.write_backpressure.try_acquire(cost, cx) else {
+            return Poll::Pending;
+        };
         trace!(
             "stream-hanlde({}) poll_write self.send_window={}, buf.len={}, n={}",
             self.id,
@@ -581,7 +763,7 @@ impl AsyncWrite for StreamHandle {
             n,
         );
         let data = &buf[0..n];
-        match self.send_data(data) {
+        match self.send_data(data, token) {
             Ok(_) => {
                 self.send_window -= n as u32;
 
@@ -617,10 +799,15 @@ impl Drop for StreamHandle {
                 | StreamState::RemoteClosing
                 | StreamState::SynReceived
                 | StreamState::SynSent => {
+                    let inbound_reply = self.is_inbound || self.state == StreamState::RemoteClosing;
                     let mut flags = self.get_flags();
                     flags.add(Flag::Rst);
                     let frame = Frame::new_window_update(flags, self.id, 0);
-                    let rst_event = StreamEvent::Frame(frame);
+                    let rst_event = if inbound_reply {
+                        StreamEvent::InboundReply(frame)
+                    } else {
+                        StreamEvent::Frame(frame)
+                    };
 
                     // Always successful unless the session is dropped
                     let _ignore = self.unbound_event_sender.unbounded_send(rst_event);
@@ -635,9 +822,11 @@ impl Drop for StreamHandle {
 }
 
 // Stream event
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub(crate) enum StreamEvent {
     Frame(Frame),
+    DataFrame(Frame, WriteBudgetToken),
+    InboundReply(Frame),
     Closed(StreamId),
     // Only use on protocol error
     GoAway,
@@ -872,7 +1061,9 @@ mod test {
 
             let event = unbound_receiver.next().await.unwrap();
             match event {
-                StreamEvent::Frame(frame) => assert!(frame.ty() == Type::Data),
+                StreamEvent::Frame(frame) | StreamEvent::DataFrame(frame, _) => {
+                    assert!(frame.ty() == Type::Data)
+                }
                 _ => panic!("must be a frame msg"),
             }
         });
@@ -1013,7 +1204,7 @@ mod test {
             let jh = tokio::spawn(tokio::time::timeout(std::time::Duration::from_secs(4), async move {
                 loop {
                     match unbound_receiver.try_recv() {
-                        Ok(ref event) if matches!(event, StreamEvent::Frame(frame) if frame.length() == TEXT.len() as u32) => break,
+                        Ok(ref event) if matches!(event, StreamEvent::Frame(frame) | StreamEvent::DataFrame(frame, _) if frame.length() == TEXT.len() as u32) => break,
                         Err(_) => (),
                         _ => panic!("must be frame with written text"),
                     }
