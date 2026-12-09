@@ -292,16 +292,14 @@ where
             | ErrorKind::ConnectionAborted
             | ErrorKind::ConnectionReset
             | ErrorKind::NotConnected
-            | ErrorKind::UnexpectedEof => {
-                self.close_proto_stream(cx);
-                return;
+            | ErrorKind::UnexpectedEof => {}
+            _ => {
+                self.event_sender.push(ProtocolEvent::Error {
+                    proto_id: self.proto_id,
+                    error,
+                });
             }
-            _ => {}
         }
-        self.event_sender.push(ProtocolEvent::Error {
-            proto_id: self.proto_id,
-            error,
-        });
         self.close_proto_stream(cx);
     }
 
@@ -821,16 +819,14 @@ where
             | ErrorKind::ConnectionAborted
             | ErrorKind::ConnectionReset
             | ErrorKind::NotConnected
-            | ErrorKind::UnexpectedEof => {
-                self.close_proto_stream(cx);
-                return;
+            | ErrorKind::UnexpectedEof => {}
+            _ => {
+                self.event_sender.push(ProtocolEvent::Error {
+                    proto_id: self.proto_id,
+                    error,
+                });
             }
-            _ => {}
         }
-        self.event_sender.push(ProtocolEvent::Error {
-            proto_id: self.proto_id,
-            error,
-        });
         self.close_proto_stream(cx);
     }
 
@@ -979,12 +975,8 @@ impl Stream for SubstreamReadPart {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize},
-    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use tokio::io::duplex;
-    use tokio_util::codec::LengthDelimitedCodec;
     use yamux::{Config as YamuxConfig, Session as YamuxSession};
 
     fn test_context() -> Arc<SessionContext> {
