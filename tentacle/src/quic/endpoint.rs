@@ -209,7 +209,7 @@ impl QuicIncoming {
     /// `Err(_)` means **this particular handshake attempt** failed (bad cert,
     /// peer-id mismatch, dropped client, …); the listener endpoint is still
     /// alive and the caller is expected to keep accepting.
-    /// The absolute deadline starts at `QuicListener::accept`, not when this
+    /// The absolute deadline starts at `QuicListener::accept_incoming`, not when this
     /// future is first polled, and is not extended by transport activity.
     pub async fn finish(self) -> Result<QuicHandshake, QuicErrorKind> {
         self.deadline
@@ -224,7 +224,7 @@ impl QuicIncoming {
 
 /// Server-side QUIC listener, wrapping a bound `quinn::Endpoint`.
 ///
-/// Each call to [`QuicListener::accept`] yields a [`QuicIncoming`] that the
+/// Each call to [`QuicListener::accept_incoming`] yields a [`QuicIncoming`] that the
 /// caller either refuses or hands off to [`QuicIncoming::finish`].
 pub struct QuicListener {
     endpoint: quinn::Endpoint,
@@ -239,16 +239,42 @@ impl QuicListener {
         &self.listen_addr
     }
 
-    /// Accept the next incoming connection attempt.
+    /// Accept the next incoming connection attempt without running the TLS
+    /// handshake yet.
     ///
     /// Returns `None` when the endpoint has been closed. The returned
     /// [`QuicIncoming`] has not been handshaken yet, so the caller can apply
     /// admission control before spending any work on it.
-    pub async fn accept(&self) -> Option<QuicIncoming> {
+    pub async fn accept_incoming(&self) -> Option<QuicIncoming> {
         self.endpoint.accept().await.map(|inner| QuicIncoming {
             inner,
             deadline: HandshakeDeadline::new(self.handshake_timeout),
         })
+    }
+
+    /// Accept the next incoming connection and drive its TLS handshake to
+    /// completion under [`QuicConfig::handshake_timeout`].
+    ///
+    /// Returns `Ok(None)` when the endpoint has been closed.
+    ///
+    /// # Deprecated
+    ///
+    /// Runs the TLS handshake inline before caller-side admission control.
+    /// Prefer [`QuicListener::accept_incoming`] followed by
+    /// [`QuicIncoming::finish`] so capacity limits can be enforced before
+    /// starting handshake work.
+    #[deprecated(
+        note = "drives TLS handshake before admission control; use `QuicListener::accept_incoming` and `QuicIncoming::finish` instead"
+    )]
+    pub async fn accept(&self) -> Result<Option<(Multiaddr, QuicHandshake)>, QuicErrorKind> {
+        let Some(incoming) = self.accept_incoming().await else {
+            return Ok(None);
+        };
+        let remote_addr = incoming.remote_address();
+        incoming
+            .finish()
+            .await
+            .map(|handshake| Some((remote_addr, handshake)))
     }
 
     /// Stop accepting new connections and close the underlying UDP socket.
@@ -669,7 +695,7 @@ mod tests {
             let _ignore = client.dial(addr).await;
         });
 
-        let incoming = crate::runtime::timeout(Duration::from_secs(5), listener.accept())
+        let incoming = crate::runtime::timeout(Duration::from_secs(5), listener.accept_incoming())
             .await
             .expect("the initial packet must reach the listener")
             .expect("endpoint still open");
@@ -813,7 +839,7 @@ mod tests {
         // Server task: accept, read up to 64 bytes from a bidi stream, echo back.
         let server_task = tokio::spawn(async move {
             let session = listener
-                .accept()
+                .accept_incoming()
                 .await
                 .expect("not closed")
                 .finish()
@@ -876,7 +902,7 @@ mod tests {
         // Drive the listener so the handshake can progress (the server-side
         // failure is fine; we only need the listener task to keep polling).
         let _server_task = tokio::spawn(async move {
-            if let Some(incoming) = listener.accept().await {
+            if let Some(incoming) = listener.accept_incoming().await {
                 let _ignore = incoming.finish().await;
             }
         });

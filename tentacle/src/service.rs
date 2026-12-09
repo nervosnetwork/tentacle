@@ -1871,7 +1871,7 @@ async fn quic_accept_loop(
         if sender.is_closed() {
             break;
         }
-        let Some(incoming) = listener.accept().await else {
+        let Some(incoming) = listener.accept_incoming().await else {
             break;
         };
         let remote_address = incoming.remote_address();

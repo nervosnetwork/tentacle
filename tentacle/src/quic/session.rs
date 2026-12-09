@@ -886,7 +886,7 @@ mod tests {
 
         let server_task = tokio::spawn(async move {
             let hs = listener
-                .accept()
+                .accept_incoming()
                 .await
                 .expect("not closed")
                 .finish()

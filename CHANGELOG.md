@@ -14,6 +14,10 @@
 - Add `QuicConfig::handshake_timeout` (default 10 seconds; zero is rejected) and
   `QuicErrorKind::HandshakeTimedOut`. Exhaustive configuration initializers and
   error matches must account for these additions.
+- Add `QuicListener::accept_incoming` returning `Option<QuicIncoming>` for
+  pre-handshake admission control and deprecate `QuicListener::accept` while
+  preserving its original `Result<Option<(Multiaddr, QuicHandshake)>, QuicErrorKind>`
+  signature for backwards compatibility.
 
 ## tentacle 0.7.5 yamux 0.3.18
 
