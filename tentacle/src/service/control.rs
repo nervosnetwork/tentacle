@@ -164,6 +164,7 @@ impl ServiceControl {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn blocked_sessions(&self) -> BlockedSessions {
         self.blocked_sessions.clone()
     }
