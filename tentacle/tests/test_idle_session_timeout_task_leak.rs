@@ -48,7 +48,7 @@ impl SessionProtocol for ChurnClient {
                 .await
                 .unwrap();
         } else if let Some(done) = self.done.lock().unwrap().take() {
-            let _ = done.send(completed);
+            let _ignore = done.send(completed);
         }
     }
 }
