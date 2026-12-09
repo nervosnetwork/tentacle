@@ -30,7 +30,7 @@ impl ServiceProtocol for FloodSenderProtocol {
     async fn connected(&mut self, context: ProtocolContextMutRef<'_>, _version: &str) {
         if context.session.ty.is_outbound() {
             for i in 0..self.burst {
-                let _ = context.send_message(Bytes::from(format!("msg-{i}"))).await;
+                let _ignore = context.send_message(Bytes::from(format!("msg-{i}"))).await;
             }
             self.sent_done.notify_one();
         }
@@ -59,7 +59,7 @@ impl ServiceProtocol for MutualPressureProtocol {
             // Send back into InnerService::service_task_receiver while our own
             // service_proto_handles channel is saturated with inbound messages.
             for i in 0..self.outbound_burst {
-                let _ = context
+                let _ignore = context
                     .send_message(Bytes::from(format!("reply-{i}")))
                     .await;
             }
@@ -161,7 +161,7 @@ async fn test_inner_service_and_protocol_handle_no_abba_deadlock() {
     let (probe_tx, probe_rx) = oneshot::channel::<()>();
     server_control
         .future_task(async move {
-            let _ = probe_tx.send(());
+            let _ignore = probe_tx.send(());
         })
         .await
         .unwrap();
@@ -171,7 +171,7 @@ async fn test_inner_service_and_protocol_handle_no_abba_deadlock() {
         .unwrap();
 
     // Also verify high-priority control stays unblocked under normal backlog.
-    let _ = server_sync_control.filter_broadcast(
+    let _ignore = server_sync_control.filter_broadcast(
         tentacle::service::TargetSession::All,
         PROTO_ID,
         Bytes::from_static(b"normal"),
@@ -193,8 +193,8 @@ async fn test_inner_service_and_protocol_handle_no_abba_deadlock() {
     assert!(received_count.load(Ordering::SeqCst) >= 48);
 
     // Both services must shut down cleanly without hanging.
-    let _ = client_control.shutdown().await;
-    let _ = server_control.shutdown().await;
+    let _ignore = client_control.shutdown().await;
+    let _ignore = server_control.shutdown().await;
     tokio::time::timeout(Duration::from_secs(5), client_task)
         .await
         .expect("client shutdown timed out")
@@ -217,7 +217,7 @@ impl ServiceHandle for SessionOpenBlockingHandle {
             // Previously `InnerService` blocked on `rx.await` in `session_open_common`,
             // causing an immediate ABBA deadlock even with an empty `handle_sender`.
             for i in 0..16 {
-                let _ = control
+                let _ignore = control
                     .send_message_to(
                         session_context.id,
                         PROTO_ID,
@@ -307,8 +307,8 @@ async fn test_session_open_handle_event_no_abba_deadlock_preserves_order() {
         "ServiceHandle::handle_event(SessionOpen) must complete before ServiceProtocol::connected"
     );
 
-    let _ = client_control.shutdown().await;
-    let _ = server_control.shutdown().await;
+    let _ignore = client_control.shutdown().await;
+    let _ignore = server_control.shutdown().await;
     tokio::time::timeout(Duration::from_secs(5), client_task)
         .await
         .expect("client shutdown timed out")
