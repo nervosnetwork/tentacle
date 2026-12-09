@@ -151,13 +151,7 @@ impl TransportDial for TcpTransport {
                             Err(_) => {
                                 Err(TransportErrorKind::Io(std::io::ErrorKind::TimedOut.into()))
                             }
-                            Ok(res) => res.map_err(|err| {
-                                if err.to_string().contains("connect_by_proxy") {
-                                    TransportErrorKind::ProxyError(err)
-                                } else {
-                                    err.into()
-                                }
-                            }),
+                            Ok(res) => res.map_err(TransportErrorKind::ProxyError),
                         }?;
                         Ok((address, stream))
                     };
@@ -246,5 +240,41 @@ mod tests {
             target_receiver.await.unwrap(),
             ("tentacle-proxy-leak.invalid".to_string(), 4242)
         );
+    }
+
+    #[tokio::test]
+    async fn proxy_dns_dial_refused_proxy_returns_proxy_error() {
+        // Bind and drop to obtain an unused loopback port that refuses connections.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_proxy_addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let address: Multiaddr = "/dns4/localhost/tcp/4242".parse().unwrap();
+        let tcp_config = TcpSocketConfig {
+            proxy_url: Some(
+                format!("socks5://user:secret@{}", closed_proxy_addr)
+                    .parse()
+                    .unwrap(),
+            ),
+            proxy_random_auth: false,
+            ..Default::default()
+        };
+        let transport = TcpTransport::new(Duration::from_secs(5), tcp_config);
+
+        let err = transport
+            .dial(address)
+            .unwrap()
+            .await
+            .expect_err("refused SOCKS proxy should fail");
+        match err {
+            TransportErrorKind::ProxyError(io_err) => {
+                let msg = io_err.to_string();
+                assert!(
+                    !msg.contains("secret"),
+                    "proxy error must redact credentials: {msg}"
+                );
+            }
+            other => panic!("expected TransportErrorKind::ProxyError, got {:?}", other),
+        }
     }
 }
