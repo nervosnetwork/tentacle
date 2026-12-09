@@ -433,6 +433,7 @@ mod tests {
     use crate::{builder::ServiceBuilder, secio::SecioKeyPair};
 
     #[test]
+    #[cfg(not(target_family = "wasm"))]
     fn pre_shutdown_ignores_late_handshake_success() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
@@ -476,6 +477,90 @@ mod tests {
                 .await;
 
             assert!(inner.listens.is_empty());
+        });
+    }
+
+    #[test]
+    #[cfg(all(feature = "quic", not(target_family = "wasm")))]
+    fn pre_shutdown_ignores_late_quic_handshake_success() {
+        use crate::quic::{config::QuicConfig, endpoint::QuicEndpoint};
+        use crate::session::QuicListenAccepted;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let server_key = SecioKeyPair::secp256k1_generated();
+            let server_ep = QuicEndpoint::new(server_key.clone(), QuicConfig::default()).unwrap();
+            let listener = server_ep
+                .listen("/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap())
+                .unwrap();
+            let server_addr = listener.listen_addr().clone();
+
+            let client_key = SecioKeyPair::secp256k1_generated();
+            let client_ep = QuicEndpoint::new(client_key.clone(), QuicConfig::default()).unwrap();
+
+            let (accepted_res, client_res) =
+                tokio::join!(listener.accept(), client_ep.dial(server_addr.clone()),);
+            let (remote_addr, server_session) = accepted_res.unwrap().unwrap();
+            let client_session = client_res.unwrap();
+            let client_conn = client_session.connection().clone();
+
+            let mut service = ServiceBuilder::<SecioKeyPair>::default()
+                .forever(true)
+                .build(());
+            let mut inner = service.inner_service.take().unwrap();
+            inner
+                .dial_protocols
+                .insert(remote_addr.clone(), TargetProtocol::All);
+            inner.state.pre_shutdown();
+
+            inner
+                .handle_session_event(SessionEvent::QuicListenAccepted(QuicListenAccepted {
+                    session: server_session,
+                    public_key: client_key.public_key(),
+                    address: remote_addr.clone(),
+                    ty: SessionType::Outbound,
+                    listen_address: Some(server_addr),
+                }))
+                .await;
+
+            assert!(inner.sessions.is_empty());
+            assert!(!inner.dial_protocols.contains_key(&remote_addr));
+            tokio::time::timeout(std::time::Duration::from_secs(2), client_conn.closed())
+                .await
+                .expect("late QUIC connection should be closed during PreShutdown");
+        });
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn capacity_limit_cleans_up_outbound_dial_protocols() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let mut service = ServiceBuilder::<SecioKeyPair>::default()
+                .max_connection_number(0)
+                .build(());
+            let mut inner = service.inner_service.take().unwrap();
+            let addr: Multiaddr = "/ip4/127.0.0.1/tcp/1337".parse().unwrap();
+            inner.state.increase();
+            inner.state.increase();
+            inner.dial_protocols.insert(addr.clone(), TargetProtocol::All);
+
+            let (stream, _peer) = tokio::io::duplex(64);
+            inner
+                .handle_session_event(SessionEvent::HandshakeSuccess {
+                    handle: Box::new(stream),
+                    public_key: None,
+                    address: addr.clone(),
+                    ty: SessionType::Outbound,
+                    listen_address: None,
+                })
+                .await;
+
+            assert!(inner.sessions.is_empty());
+            assert!(
+                !inner.dial_protocols.contains_key(&addr),
+                "dial_protocols entry must be removed when connection limit rejects outbound handshake"
+            );
         });
     }
 }
@@ -1460,6 +1545,13 @@ where
                 if !self.reached_max_connection_limit() {
                     self.session_open(handle, public_key, address, ty, listen_address)
                         .await;
+                } else {
+                    if ty.is_outbound() {
+                        self.dial_protocols.remove(&address);
+                    }
+                    crate::runtime::spawn(async move {
+                        let _ignore = handle.shutdown().await;
+                    });
                 }
             }
             #[cfg(feature = "quic")]
@@ -1487,6 +1579,9 @@ where
                     )
                     .await;
                 } else {
+                    if accepted.ty.is_outbound() {
+                        self.dial_protocols.remove(&accepted.address);
+                    }
                     accepted
                         .session
                         .connection()
