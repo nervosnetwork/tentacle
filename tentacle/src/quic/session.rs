@@ -52,7 +52,7 @@ use crate::{
         SessionEvent, SessionMeta, SessionState, decr_pending_session_event, split_spawn_framed,
     },
     substream::{
-        ProtocolEvent, SubstreamBuilder, SubstreamInner, SubstreamWritePartBuilder,
+        EncodeTagCodec, ProtocolEvent, SubstreamBuilder, SubstreamInner, SubstreamWritePartBuilder,
         decr_pending_protocol_message,
     },
 };
@@ -401,7 +401,9 @@ impl QuicSession {
 
         match proto.spawn {
             Some(ref spawn) => {
-                let mut part = FramedParts::new(raw_part.io, (proto.codec)());
+                let codec: Box<dyn crate::traits::Codec + Send + 'static> =
+                    Box::new(EncodeTagCodec((proto.codec)()));
+                let mut part = FramedParts::new(raw_part.io, codec);
                 part.read_buf = raw_part.read_buf;
                 part.write_buf = raw_part.write_buf;
                 let (write, read) = split_spawn_framed(part);
