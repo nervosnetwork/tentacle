@@ -20,7 +20,7 @@
 //!   variants and mapped onto `SessionState`.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io,
     pin::Pin,
     sync::{Arc, atomic::Ordering},
@@ -126,7 +126,7 @@ pub(crate) struct QuicSession {
     service_sender: Buffer<SessionEvent>,
     /// InnerService → session.
     service_receiver: priority_mpsc::Receiver<SessionEvent>,
-    pending_service_event: Option<(Priority, SessionEvent)>,
+    pending_service_events: VecDeque<(Priority, SessionEvent)>,
 
     service_proto_senders: IntMap<ProtocolId, Buffer<ServiceProtocolEvent>>,
     session_proto_senders: IntMap<ProtocolId, Buffer<SessionProtocolEvent>>,
@@ -192,7 +192,7 @@ impl QuicSession {
             proto_event_receiver,
             service_sender: Buffer::new(service_sender),
             service_receiver,
-            pending_service_event: None,
+            pending_service_events: VecDeque::new(),
             service_proto_senders: meta.service_proto_senders,
             session_proto_senders: meta.session_proto_senders,
             state: SessionState::Normal,
@@ -612,7 +612,7 @@ impl QuicSession {
 
         match poll_next_service_event(
             &mut self.service_receiver,
-            &mut self.pending_service_event,
+            &mut self.pending_service_events,
             allow_protocol_message,
             cx,
         ) {
