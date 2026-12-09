@@ -935,17 +935,15 @@ where
     /// cannot suppress a legitimate dial by advertising a spoofed
     /// `/p2p/<victim>` address.
     fn is_peer_id_authenticated_connected(&self, address: &Multiaddr) -> bool {
-        let peer_id = match extract_peer_id(address) {
-            Some(id) => id,
-            None => return false,
+        let Some(peer_id) = extract_peer_id(address) else {
+            return false;
         };
         self.sessions.values().any(|controller| {
             controller
                 .inner
                 .remote_pubkey
                 .as_ref()
-                .map(|key| key.peer_id() == peer_id)
-                .unwrap_or(false)
+                .is_some_and(|key| key.peer_id() == peer_id)
         })
     }
 
