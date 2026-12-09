@@ -200,6 +200,12 @@ impl<'a> Protocol<'a> {
 
     /// Encode this protocol by writing its binary representation into
     /// the given `BufMut` impl.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self` is [`Protocol::P2P`] containing invalid multihash bytes
+    /// (for example when constructed directly rather than parsed via `FromStr`
+    /// or `TryFrom`).
     pub fn write_to_bytes<W: BufMut>(&self, w: &mut W) {
         use unsigned_varint::encode;
         let mut buf = encode::u32_buffer();
