@@ -318,7 +318,7 @@ mod tests {
         impl ServiceProtocol for PendingInitProtocol {
             async fn init(&mut self, _context: &mut ProtocolContext) {
                 if let Some(tx) = self.started.take() {
-                    let _ = tx.send(());
+                    let _ignore = tx.send(());
                 }
                 PendingUntilDropped(self.dropped.clone()).await;
             }
