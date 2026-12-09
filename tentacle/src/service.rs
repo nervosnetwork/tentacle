@@ -73,7 +73,8 @@ async fn run_cancelable<F>(future: F, receiver: futures::channel::oneshot::Recei
 where
     F: Future<Output = ()>,
 {
-    let _ignore = future::select(Box::pin(future), receiver).await;
+    let future = std::pin::pin!(future);
+    let _ignore = future::select(future, receiver).await;
 }
 
 #[cfg(test)]
@@ -277,7 +278,7 @@ mod tests {
 
     /// Confirms the helper's signature accepts arbitrary `Future<Output=()>`
     /// values, including ones containing user-provided async blocks, without
-    /// requiring `Unpin` from the caller (it `Box::pin`s internally).
+    /// requiring `Unpin` from the caller (it pins on the stack internally).
     #[tokio::test]
     async fn cancelable_accepts_non_unpin_async_block() {
         let ran = Arc::new(AtomicBool::new(false));
@@ -295,6 +296,71 @@ mod tests {
         .await;
 
         assert!(ran.load(Ordering::SeqCst));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn service_shutdown_cancels_pending_protocol_init() {
+        use crate::{
+            ProtocolId,
+            builder::{MetaBuilder, ServiceBuilder},
+            context::ProtocolContext,
+            service::ProtocolHandle,
+            traits::ServiceProtocol,
+        };
+
+        struct PendingInitProtocol {
+            started: Option<oneshot::Sender<()>>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        #[async_trait::async_trait]
+        impl ServiceProtocol for PendingInitProtocol {
+            async fn init(&mut self, _context: &mut ProtocolContext) {
+                if let Some(tx) = self.started.take() {
+                    let _ = tx.send(());
+                }
+                PendingUntilDropped(self.dropped.clone()).await;
+            }
+        }
+
+        let (started_tx, started_rx) = oneshot::channel();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_clone = dropped.clone();
+
+        let meta = MetaBuilder::new()
+            .id(ProtocolId::new(1))
+            .service_handle(move || {
+                ProtocolHandle::Callback(Box::new(PendingInitProtocol {
+                    started: Some(started_tx),
+                    dropped: dropped_clone,
+                }))
+            })
+            .build();
+
+        let mut service = ServiceBuilder::<crate::secio::SecioKeyPair>::default()
+            .insert_protocol(meta)
+            .forever(true)
+            .build(());
+        let control = service.control().clone();
+        let service_handle = tokio::spawn(async move { service.run().await });
+
+        tokio::time::timeout(Duration::from_secs(2), started_rx)
+            .await
+            .expect("protocol init did not start")
+            .unwrap();
+
+        control.shutdown().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), service_handle)
+            .await
+            .expect("service shutdown hung while protocol init was pending")
+            .unwrap();
+
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "pending protocol init future was not cancelled on service shutdown"
+        );
     }
 }
 
