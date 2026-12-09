@@ -2532,8 +2532,8 @@ mod ping_flood_regression {
             session.streams.insert(1, frame_sender);
 
             let mut cx = Context::from_waker(noop_waker_ref());
-            let _ = Pin::new(&mut session).poll_next(&mut cx);
-            let _ = Pin::new(&mut session).poll_next(&mut cx);
+            let _ignore = Pin::new(&mut session).poll_next(&mut cx);
+            let _ignore = Pin::new(&mut session).poll_next(&mut cx);
 
             assert!(session.local_go_away);
             assert_eq!(session.pending_inbound_replies, 0);
