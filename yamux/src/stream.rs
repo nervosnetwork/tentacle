@@ -1454,4 +1454,94 @@ mod test {
             assert_eq!(&stream.read_buf[0][..], b"abc");
         });
     }
+
+    #[test]
+    fn test_read_buf_len_matches_chunk_sum_across_mixed_appends_and_reads() {
+        let rt = rt();
+        rt.block_on(async {
+            let (mut frame_sender, frame_receiver) = channel(128);
+            let (unbound_sender, _unbound_receiver) = unbounded();
+            let mut stream = StreamHandle::new(
+                1,
+                unbound_sender,
+                frame_receiver,
+                StreamState::Init,
+                INITIAL_STREAM_WINDOW,
+            );
+
+            let assert_invariant = |stream: &StreamHandle| {
+                let sum: usize = stream.read_buf.iter().map(|b| b.len()).sum();
+                assert_eq!(
+                    stream.read_buf_len, sum,
+                    "read_buf_len ({}) drifted from sum of chunks ({})",
+                    stream.read_buf_len, sum
+                );
+            };
+
+            // 1. Small fragmented frames that coalesce into a single chunk.
+            for chunk in [b"ab".as_slice(), b"cde", b"f"] {
+                frame_sender
+                    .send(Frame::new_data(Flags::default(), 1, BytesMut::from(chunk)))
+                    .await
+                    .unwrap();
+            }
+            // 2. Large frame (>= coalesce threshold) pushed as a separate chunk.
+            let large = vec![b'X'; 8 * 1024];
+            frame_sender
+                .send(Frame::new_data(
+                    Flags::default(),
+                    1,
+                    BytesMut::from(large.as_slice()),
+                ))
+                .await
+                .unwrap();
+            // 3. Another small frame following the large chunk.
+            frame_sender
+                .send(Frame::new_data(
+                    Flags::default(),
+                    1,
+                    BytesMut::from(&b"tail"[..]),
+                ))
+                .await
+                .unwrap();
+
+            // Partial read inside first chunk.
+            let mut buf = [0u8; 4];
+            assert_eq!(stream.read(&mut buf).await.unwrap(), 4);
+            assert_eq!(&buf, b"abcd");
+            assert_invariant(&stream);
+
+            // Append more small data while partial chunks remain.
+            frame_sender
+                .send(Frame::new_data(
+                    Flags::default(),
+                    1,
+                    BytesMut::from(&b"12345"[..]),
+                ))
+                .await
+                .unwrap();
+
+            // Read across the remaining first chunk into the large chunk.
+            let mut mid = vec![0u8; 4098];
+            let n = stream.read(&mut mid).await.unwrap();
+            assert_eq!(n, 4098);
+            assert_eq!(&mid[..2], b"ef");
+            assert!(mid[2..].iter().all(|&b| b == b'X'));
+            assert_invariant(&stream);
+
+            // Drain everything remaining in small slices.
+            let mut drained = Vec::new();
+            let expected_remaining = stream.read_buf_len;
+            while drained.len() < expected_remaining {
+                let mut part = [0u8; 1024];
+                let n = stream.read(&mut part).await.unwrap();
+                assert!(n > 0);
+                drained.extend_from_slice(&part[..n]);
+                assert_invariant(&stream);
+            }
+            assert_eq!(stream.read_buf_len, 0);
+            assert!(stream.read_buf.is_empty());
+            assert!(drained.ends_with(b"tail12345"));
+        });
+    }
 }
