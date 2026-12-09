@@ -200,6 +200,12 @@ impl<'a> Protocol<'a> {
 
     /// Encode this protocol by writing its binary representation into
     /// the given `BufMut` impl.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self` is [`Protocol::P2P`] containing invalid multihash bytes
+    /// (for example when constructed directly rather than parsed via `FromStr`
+    /// or `TryFrom`).
     pub fn write_to_bytes<W: BufMut>(&self, w: &mut W) {
         use unsigned_varint::encode;
         let mut buf = encode::u32_buffer();
@@ -237,6 +243,7 @@ impl<'a> Protocol<'a> {
                 w.put(bytes)
             }
             Protocol::P2P(b) => {
+                check_p2p(b).expect("invalid p2p multihash bytes");
                 w.put(encode::u32(P2P, &mut buf));
                 w.put(encode::usize(b.len(), &mut encode::usize_buffer()));
                 w.put(&b[..])
