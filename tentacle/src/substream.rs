@@ -112,6 +112,59 @@ pub(crate) enum ProtocolEvent {
     TimeoutCheck,
 }
 
+fn poll_next_protocol_event(
+    receiver: &mut priority_mpsc::Receiver<ProtocolEvent>,
+    pending_events: &mut VecDeque<(Priority, ProtocolEvent)>,
+    allow_data: bool,
+    cx: &mut Context,
+) -> Poll<Option<(Priority, ProtocolEvent)>> {
+    if allow_data {
+        if let Some(event) = pending_events.pop_front() {
+            return Poll::Ready(Some(event));
+        }
+        return Pin::new(receiver).as_mut().poll_next(cx);
+    }
+
+    loop {
+        match receiver.poll_next_high(cx) {
+            Poll::Ready(Some(event)) => {
+                if matches!(event, ProtocolEvent::Message { .. }) {
+                    // Defer quick data while keeping control events (such as
+                    // ProtocolEvent::Close) moving ahead of it.
+                    pending_events.push_back((Priority::High, event));
+                } else {
+                    return Poll::Ready(Some((Priority::High, event)));
+                }
+            }
+            Poll::Ready(None) => return Poll::Ready(None),
+            Poll::Pending => return Poll::Pending,
+        }
+    }
+}
+
+fn clear_write_buffers_and_release_pending(
+    context: &SessionContext,
+    high_write_buf: &mut VecDeque<bytes::Bytes>,
+    write_buf: &mut VecDeque<bytes::Bytes>,
+    pending_events: &mut VecDeque<(Priority, ProtocolEvent)>,
+) {
+    let mut discarded = 0usize;
+    for frame in high_write_buf.drain(..) {
+        discarded = discarded.saturating_add(frame.len());
+    }
+    for frame in write_buf.drain(..) {
+        discarded = discarded.saturating_add(frame.len());
+    }
+    for (_, event) in pending_events.drain(..) {
+        if let ProtocolEvent::Message { data } = event {
+            discarded = discarded.saturating_add(data.len());
+        }
+    }
+    if discarded > 0 {
+        context.decr_pending_data_size(discarded);
+    }
+}
+
 /// Each custom protocol in a session corresponds to a sub stream
 /// Can be seen as the route of each protocol
 pub(crate) struct Substream<U> {
@@ -133,7 +186,7 @@ pub(crate) struct Substream<U> {
     event_sender: Buffer<ProtocolEvent>,
     /// Receive events from session
     event_receiver: priority_mpsc::Receiver<ProtocolEvent>,
-    pending_event: Option<(Priority, ProtocolEvent)>,
+    pending_events: VecDeque<(Priority, ProtocolEvent)>,
 
     service_proto_sender: Option<Buffer<ServiceProtocolEvent>>,
     session_proto_sender: Option<Buffer<SessionProtocolEvent>>,
@@ -338,8 +391,12 @@ where
                 }
             }
             ProtocolEvent::Close { .. } => {
-                self.high_write_buf.clear();
-                self.write_buf.clear();
+                clear_write_buffers_and_release_pending(
+                    &self.context,
+                    &mut self.high_write_buf,
+                    &mut self.write_buf,
+                    &mut self.pending_events,
+                );
                 self.dead = true;
             }
             _ => (),
@@ -388,28 +445,15 @@ where
             return Poll::Ready(None);
         }
 
-        if self.has_write_backpressure() && allow_data {
-            return Poll::Pending;
-        }
+        let allow_data = allow_data && !self.has_write_backpressure();
 
-        let next_event = if let Some(event) = self.pending_event.take() {
-            Poll::Ready(Some(event))
-        } else if allow_data {
-            Pin::new(&mut self.event_receiver).as_mut().poll_next(cx)
-        } else {
-            match self.event_receiver.try_next_high() {
-                Ok(Some(event)) => Poll::Ready(Some((Priority::High, event))),
-                Ok(None) => Poll::Ready(None),
-                Err(_) => Poll::Pending,
-            }
-        };
-
-        match next_event {
+        match poll_next_protocol_event(
+            &mut self.event_receiver,
+            &mut self.pending_events,
+            allow_data,
+            cx,
+        ) {
             Poll::Ready(Some((priority, event))) => {
-                if !allow_data && matches!(event, ProtocolEvent::Message { .. }) {
-                    self.pending_event = Some((priority, event));
-                    return Poll::Pending;
-                }
                 if self.handle_proto_event(cx, event, priority) {
                     Poll::Pending
                 } else {
@@ -669,7 +713,7 @@ impl SubstreamBuilder {
 
             event_sender: Buffer::new(self.event_sender),
             event_receiver: self.event_receiver,
-            pending_event: None,
+            pending_events: VecDeque::new(),
 
             service_proto_sender: self.service_proto_sender,
             session_proto_sender: self.session_proto_sender,
@@ -697,7 +741,7 @@ pub(crate) struct SubstreamWritePart<U> {
     event_sender: Buffer<ProtocolEvent>,
     /// Receive events from session
     event_receiver: priority_mpsc::Receiver<ProtocolEvent>,
-    pending_event: Option<(Priority, ProtocolEvent)>,
+    pending_events: VecDeque<(Priority, ProtocolEvent)>,
 
     context: Arc<SessionContext>,
 }
@@ -826,8 +870,12 @@ where
                 }
             }
             ProtocolEvent::Close { .. } => {
-                self.high_write_buf.clear();
-                self.write_buf.clear();
+                clear_write_buffers_and_release_pending(
+                    &self.context,
+                    &mut self.high_write_buf,
+                    &mut self.write_buf,
+                    &mut self.pending_events,
+                );
                 self.dead = true;
             }
             _ => (),
@@ -840,28 +888,15 @@ where
             return Poll::Ready(None);
         }
 
-        if self.has_write_backpressure() && allow_data {
-            return Poll::Pending;
-        }
+        let allow_data = allow_data && !self.has_write_backpressure();
 
-        let next_event = if let Some(event) = self.pending_event.take() {
-            Poll::Ready(Some(event))
-        } else if allow_data {
-            Pin::new(&mut self.event_receiver).as_mut().poll_next(cx)
-        } else {
-            match self.event_receiver.try_next_high() {
-                Ok(Some(event)) => Poll::Ready(Some((Priority::High, event))),
-                Ok(None) => Poll::Ready(None),
-                Err(_) => Poll::Pending,
-            }
-        };
-
-        match next_event {
+        match poll_next_protocol_event(
+            &mut self.event_receiver,
+            &mut self.pending_events,
+            allow_data,
+            cx,
+        ) {
             Poll::Ready(Some((priority, event))) => {
-                if !allow_data && matches!(event, ProtocolEvent::Message { .. }) {
-                    self.pending_event = Some((priority, event));
-                    return Poll::Pending;
-                }
                 if self.handle_proto_event(cx, event, priority) {
                     Poll::Pending
                 } else {
@@ -1112,7 +1147,7 @@ impl SubstreamWritePartBuilder {
 
             event_sender: Buffer::new(self.event_sender),
             event_receiver: self.event_receiver,
-            pending_event: None,
+            pending_events: VecDeque::new(),
         }
     }
 }
@@ -1167,9 +1202,17 @@ mod tests {
         context.incr_pending_data_size(frame.len());
         write_part.write_buf.push_back(frame);
 
-        let waker = noop_waker_ref();
-        let mut cx = Context::from_waker(waker);
+        struct FlagWaker(AtomicBool);
+        impl futures::task::ArcWake for FlagWaker {
+            fn wake_by_ref(arc_self: &Arc<Self>) {
+                arc_self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let woken = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let waker = futures::task::waker_ref(&woken);
+        let mut cx = Context::from_waker(&waker);
         assert!(Pin::new(&mut write_part).poll_next(&mut cx).is_pending());
+        assert!(!woken.0.load(Ordering::SeqCst));
 
         proto_event_tx
             .try_quick_send(ProtocolEvent::Close {
@@ -1177,15 +1220,24 @@ mod tests {
                 proto_id: write_part.proto_id,
             })
             .unwrap();
+        assert!(
+            woken.0.load(Ordering::SeqCst),
+            "enqueueing Close under write_pending must wake the substream task"
+        );
 
         assert!(Pin::new(&mut write_part).poll_next(&mut cx).is_ready());
         assert!(write_part.dead);
         assert!(write_part.high_write_buf.is_empty());
         assert!(write_part.write_buf.is_empty());
+        assert_eq!(
+            context.pending_data_size(),
+            0,
+            "Close must release pending_data_size for discarded write frames"
+        );
     }
 
     #[test]
-    fn try_next_high_does_not_drain_normal_messages() {
+    fn poll_next_high_does_not_drain_normal_messages_and_handles_closed_with_buffered_normal() {
         let (tx, mut rx) = priority_mpsc::channel(16);
         tx.try_send(ProtocolEvent::Message {
             data: Bytes::from_static(b"data"),
@@ -1197,13 +1249,117 @@ mod tests {
         })
         .unwrap();
 
+        let waker = noop_waker_ref();
+        let mut cx = Context::from_waker(waker);
+
         assert!(matches!(
-            rx.try_next_high().unwrap(),
-            Some(ProtocolEvent::Close { .. })
+            rx.poll_next_high(&mut cx),
+            Poll::Ready(Some(ProtocolEvent::Close { .. }))
         ));
+        // Drop sender while a normal-priority message is still buffered:
+        // poll_next_high must NOT treat the stream as closed/ended prematurely.
+        drop(tx);
+        assert!(matches!(rx.poll_next_high(&mut cx), Poll::Pending));
         assert!(matches!(
             rx.try_next().unwrap(),
             Some((Priority::Normal, ProtocolEvent::Message { .. }))
         ));
+        assert!(matches!(rx.poll_next_high(&mut cx), Poll::Ready(None)));
+    }
+
+    #[test]
+    fn write_pending_quick_data_does_not_hide_close_in_substream_and_write_part() {
+        struct FlagWaker(AtomicBool);
+        impl futures::task::ArcWake for FlagWaker {
+            fn wake_by_ref(arc_self: &Arc<Self>) {
+                arc_self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // Case 1: SubstreamWritePart
+        {
+            let (raw, _peer) = tokio::io::duplex(64);
+            let mut config = YamuxConfig::default();
+            config.enable_keepalive = false;
+            let mut yamux = YamuxSession::new(raw, config, YamuxSessionType::Client);
+            let stream = yamux.open_stream().unwrap();
+            let substream = Framed::new(SubstreamInner::Yamux(stream), LengthDelimitedCodec::new());
+            let (sink, _read) = substream.split();
+
+            let (session_event_tx, _session_event_rx) = mpsc::channel(16);
+            let (proto_event_tx, proto_event_rx) = priority_mpsc::channel(16);
+            let context = session_context();
+            let mut write_part =
+                SubstreamWritePartBuilder::new(session_event_tx, proto_event_rx, context.clone())
+                    .build(sink);
+
+            let woken = Arc::new(FlagWaker(AtomicBool::new(false)));
+            let waker = futures::task::waker_ref(&woken);
+            let mut cx = Context::from_waker(&waker);
+
+            let quick_data = Bytes::from_static(b"quick");
+            context.incr_pending_data_size(quick_data.len());
+            proto_event_tx
+                .try_quick_send(ProtocolEvent::Message { data: quick_data })
+                .unwrap();
+
+            // Poll with allow_data = false: defers quick data and registers waker.
+            assert!(write_part.recv_event(&mut cx, false).is_pending());
+            assert_eq!(write_part.pending_events.len(), 1);
+            woken.0.store(false, Ordering::SeqCst);
+
+            // Enqueue Close behind deferred quick data: must wake and bypass.
+            proto_event_tx
+                .try_quick_send(ProtocolEvent::Close {
+                    id: write_part.id,
+                    proto_id: write_part.proto_id,
+                })
+                .unwrap();
+            assert!(woken.0.load(Ordering::SeqCst));
+            assert!(write_part.recv_event(&mut cx, false).is_ready());
+            assert!(write_part.dead);
+            assert_eq!(context.pending_data_size(), 0);
+        }
+
+        // Case 2: Ordinary Substream
+        {
+            let (raw, _peer) = tokio::io::duplex(64);
+            let mut config = YamuxConfig::default();
+            config.enable_keepalive = false;
+            let mut yamux = YamuxSession::new(raw, config, YamuxSessionType::Client);
+            let stream = yamux.open_stream().unwrap();
+            let framed = Framed::new(SubstreamInner::Yamux(stream), LengthDelimitedCodec::new());
+
+            let (session_event_tx, _session_event_rx) = mpsc::channel(16);
+            let (proto_event_tx, proto_event_rx) = priority_mpsc::channel(16);
+            let context = session_context();
+            let mut sub = SubstreamBuilder::new(session_event_tx, proto_event_rx, context.clone())
+                .build(framed);
+
+            let woken = Arc::new(FlagWaker(AtomicBool::new(false)));
+            let waker = futures::task::waker_ref(&woken);
+            let mut cx = Context::from_waker(&waker);
+
+            let quick_data = Bytes::from_static(b"quick");
+            context.incr_pending_data_size(quick_data.len());
+            proto_event_tx
+                .try_quick_send(ProtocolEvent::Message { data: quick_data })
+                .unwrap();
+
+            assert!(sub.recv_event(&mut cx, false).is_pending());
+            assert_eq!(sub.pending_events.len(), 1);
+            woken.0.store(false, Ordering::SeqCst);
+
+            proto_event_tx
+                .try_quick_send(ProtocolEvent::Close {
+                    id: sub.id,
+                    proto_id: sub.proto_id,
+                })
+                .unwrap();
+            assert!(woken.0.load(Ordering::SeqCst));
+            assert!(sub.recv_event(&mut cx, false).is_ready());
+            assert!(sub.dead);
+            assert_eq!(context.pending_data_size(), 0);
+        }
     }
 }
