@@ -1815,6 +1815,7 @@ where
             if self.listens.is_empty() && self.state.is_shutdown() && self.sessions.is_empty() {
                 debug!("shutdown because all state is empty head");
                 self.shutdown.store(true, Ordering::SeqCst);
+                self.service_task_budget.wake_all();
                 self.wait_handle_poll().await;
                 break;
             }

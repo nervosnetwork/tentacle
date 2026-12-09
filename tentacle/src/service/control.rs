@@ -1,16 +1,20 @@
 use futures::prelude::*;
 
+use std::collections::VecDeque;
 use std::fmt::Debug;
+use std::pin::Pin;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use crate::{
     ProtocolId, SessionId,
     channel::mpsc,
     error::SendErrorKind,
+    lock::Mutex,
     multiaddr::Multiaddr,
     service::{
         TargetProtocol, TargetSession,
@@ -33,9 +37,11 @@ impl<'a> ServiceTaskBudgetGuard<'a> {
             should_release: true,
         })
     }
-    pub fn cancel_release(mut self) -> Self {
+
+    /// Hand ownership of the acquired budget slot to the queued task so
+    /// dropping this guard does not release it.
+    pub fn commit(mut self) {
         self.should_release = false;
-        self
     }
 }
 
@@ -47,10 +53,17 @@ impl<'a> Drop for ServiceTaskBudgetGuard<'a> {
     }
 }
 
+#[derive(Default)]
+struct BudgetWaiters {
+    next_id: u64,
+    list: VecDeque<(u64, Waker)>,
+}
+
 #[derive(Clone)]
 pub(crate) struct ServiceTaskBudget {
     limit: usize,
     queued: Arc<AtomicUsize>,
+    waiters: Arc<Mutex<BudgetWaiters>>,
 }
 
 impl ServiceTaskBudget {
@@ -58,6 +71,7 @@ impl ServiceTaskBudget {
         ServiceTaskBudget {
             limit,
             queued: Arc::new(AtomicUsize::new(0)),
+            waiters: Arc::new(Mutex::new(BudgetWaiters::default())),
         }
     }
 
@@ -81,6 +95,125 @@ impl ServiceTaskBudget {
 
     pub(crate) fn release(&self) {
         self.queued.fetch_sub(1, Ordering::AcqRel);
+        let waker = self.waiters.lock().list.pop_front().map(|(_, w)| w);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    pub(crate) fn wake_all(&self) {
+        let wakers: Vec<Waker> = {
+            let mut waiters = self.waiters.lock();
+            waiters.list.drain(..).map(|(_, w)| w).collect()
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    fn acquire_async<'a>(&'a self, closed: &'a AtomicBool) -> AcquireBudgetFuture<'a> {
+        AcquireBudgetFuture {
+            budget: self,
+            closed,
+            waiter_id: None,
+        }
+    }
+}
+
+struct AcquireBudgetFuture<'a> {
+    budget: &'a ServiceTaskBudget,
+    closed: &'a AtomicBool,
+    waiter_id: Option<u64>,
+}
+
+impl<'a> Future for AcquireBudgetFuture<'a> {
+    type Output = std::result::Result<ServiceTaskBudgetGuard<'a>, SendErrorKind>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Poll::Ready(Err(SendErrorKind::BrokenPipe));
+        }
+        if self.budget.acquire().is_ok() {
+            self.remove_waiter();
+            return Poll::Ready(Ok(ServiceTaskBudgetGuard {
+                budget: self.budget,
+                should_release: true,
+            }));
+        }
+
+        let mut waiters = self.budget.waiters.lock();
+        if self.closed.load(Ordering::SeqCst) {
+            if let Some(id) = self.waiter_id.take() {
+                if let Some(pos) = waiters.list.iter().position(|(wid, _)| *wid == id) {
+                    waiters.list.remove(pos);
+                }
+            }
+            return Poll::Ready(Err(SendErrorKind::BrokenPipe));
+        }
+        if self.budget.acquire().is_ok() {
+            if let Some(id) = self.waiter_id.take() {
+                if let Some(pos) = waiters.list.iter().position(|(wid, _)| *wid == id) {
+                    waiters.list.remove(pos);
+                }
+            }
+            return Poll::Ready(Ok(ServiceTaskBudgetGuard {
+                budget: self.budget,
+                should_release: true,
+            }));
+        }
+
+        if let Some(id) = self.waiter_id {
+            if let Some((_, existing)) = waiters.list.iter_mut().find(|(wid, _)| *wid == id) {
+                existing.clone_from(cx.waker());
+            } else {
+                waiters.list.push_back((id, cx.waker().clone()));
+            }
+        } else {
+            let id = waiters.next_id;
+            waiters.next_id = waiters.next_id.wrapping_add(1);
+            waiters.list.push_back((id, cx.waker().clone()));
+            self.waiter_id = Some(id);
+        }
+        Poll::Pending
+    }
+}
+
+impl<'a> AcquireBudgetFuture<'a> {
+    fn remove_waiter(&mut self) {
+        if let Some(id) = self.waiter_id.take() {
+            let mut waiters = self.budget.waiters.lock();
+            if let Some(pos) = waiters.list.iter().position(|(wid, _)| *wid == id) {
+                waiters.list.remove(pos);
+            }
+        }
+    }
+}
+
+impl Drop for AcquireBudgetFuture<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.waiter_id.take() {
+            let next_waker = {
+                let mut waiters = self.budget.waiters.lock();
+                let was_present =
+                    if let Some(pos) = waiters.list.iter().position(|(wid, _)| *wid == id) {
+                        waiters.list.remove(pos);
+                        true
+                    } else {
+                        false
+                    };
+                // If this waiter was already popped/woken by a release but
+                // cancelled before consuming the slot, forward the wakeup to
+                // the next waiter while budget is still available.
+                if !was_present && self.budget.queued.load(Ordering::Acquire) < self.budget.limit {
+                    waiters.list.pop_front().map(|(_, w)| w)
+                } else {
+                    None
+                }
+            };
+            if let Some(waker) = next_waker {
+                waker.wake();
+            }
+        }
     }
 }
 
@@ -123,18 +256,19 @@ impl ServiceControl {
             return Err(SendErrorKind::BrokenPipe);
         }
         let acquired_budget = acquire_task_budget(&event, &self.task_budget)?;
-        self.task_sender
-            .try_send(event)
-            .map_err(|err| {
-                if err.is_full() {
-                    SendErrorKind::WouldBlock
-                } else {
-                    SendErrorKind::BrokenPipe
-                }
-            })
-            .inspect(|_| {
-                acquired_budget.map(|x| x.cancel_release());
-            })
+        let res = self.task_sender.try_send(event).map_err(|err| {
+            if err.is_full() {
+                SendErrorKind::WouldBlock
+            } else {
+                SendErrorKind::BrokenPipe
+            }
+        });
+        if res.is_ok() {
+            if let Some(guard) = acquired_budget {
+                guard.commit();
+            }
+        }
+        res
     }
 
     /// Send raw event on quick channel
@@ -144,18 +278,19 @@ impl ServiceControl {
             return Err(SendErrorKind::BrokenPipe);
         }
         let acquired_budget = acquire_task_budget(&event, &self.task_budget)?;
-        self.task_sender
-            .try_quick_send(event)
-            .map_err(|err| {
-                if err.is_full() {
-                    SendErrorKind::WouldBlock
-                } else {
-                    SendErrorKind::BrokenPipe
-                }
-            })
-            .inspect(|_| {
-                acquired_budget.map(|x| x.cancel_release());
-            })
+        let res = self.task_sender.try_quick_send(event).map_err(|err| {
+            if err.is_full() {
+                SendErrorKind::WouldBlock
+            } else {
+                SendErrorKind::BrokenPipe
+            }
+        });
+        if res.is_ok() {
+            if let Some(guard) = acquired_budget {
+                guard.commit();
+            }
+        }
+        res
     }
 
     /// Create a new listener
@@ -400,17 +535,21 @@ impl ServiceAsyncControl {
         if self.closed.load(Ordering::SeqCst) {
             return Err(SendErrorKind::BrokenPipe);
         }
-        let acquired_budget = acquire_task_budget(&event, &self.task_budget)?;
-        self.task_sender
-            .async_send(event)
-            .await
-            .map_err(|_err| {
-                // await only return err when channel close
-                SendErrorKind::BrokenPipe
-            })
-            .inspect(|_| {
-                acquired_budget.map(|x| x.cancel_release());
-            })
+        let acquired_budget = if event.counts_against_budget() {
+            Some(self.task_budget.acquire_async(&self.closed).await?)
+        } else {
+            None
+        };
+        let res = self.task_sender.async_send(event).await.map_err(|_err| {
+            // await only return err when channel close
+            SendErrorKind::BrokenPipe
+        });
+        if res.is_ok() {
+            if let Some(guard) = acquired_budget {
+                guard.commit();
+            }
+        }
+        res
     }
 
     /// Send raw event on quick channel
@@ -419,17 +558,25 @@ impl ServiceAsyncControl {
         if self.closed.load(Ordering::SeqCst) {
             return Err(SendErrorKind::BrokenPipe);
         }
-        let acquired_budget = acquire_task_budget(&event, &self.task_budget)?;
-        self.task_sender
+        let acquired_budget = if event.counts_against_budget() {
+            Some(self.task_budget.acquire_async(&self.closed).await?)
+        } else {
+            None
+        };
+        let res = self
+            .task_sender
             .async_quick_send(event)
             .await
             .map_err(|_err| {
                 // await only return err when channel close
                 SendErrorKind::BrokenPipe
-            })
-            .inspect(|_| {
-                acquired_budget.map(|x| x.cancel_release());
-            })
+            });
+        if res.is_ok() {
+            if let Some(guard) = acquired_budget {
+                guard.commit();
+            }
+        }
+        res
     }
 
     /// Create a new listener
@@ -977,5 +1124,144 @@ mod tests {
             Err(SendErrorKind::WouldBlock)
         ));
         assert!(control.open_protocol(1.into(), 1.into()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn async_send_and_quick_send_wait_for_budget_and_resume_on_release() {
+        for quick in [false, true] {
+            let (control, budget, _receiver) = make_control(8, 1);
+            let async_control: ServiceAsyncControl = control.into();
+
+            // First counted send consumes the single budget slot.
+            if quick {
+                async_control
+                    .quick_filter_broadcast(TargetSession::All, 1.into(), Bytes::new())
+                    .await
+                    .unwrap();
+            } else {
+                async_control
+                    .filter_broadcast(TargetSession::All, 1.into(), Bytes::new())
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(budget.queued.load(Ordering::Acquire), 1);
+
+            // Second async send must wait (Pending), not immediately return WouldBlock.
+            let c2 = async_control.clone();
+            let mut fut = Box::pin(async move {
+                if quick {
+                    c2.quick_filter_broadcast(TargetSession::All, 1.into(), Bytes::new())
+                        .await
+                } else {
+                    c2.filter_broadcast(TargetSession::All, 1.into(), Bytes::new())
+                        .await
+                }
+            });
+
+            let woken = Arc::new(AtomicBool::new(false));
+            struct NotifyFlag(Arc<AtomicBool>);
+            impl futures::task::ArcWake for NotifyFlag {
+                fn wake_by_ref(arc_self: &Arc<Self>) {
+                    arc_self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            let waker_flag = Arc::new(NotifyFlag(woken.clone()));
+            let waker = futures::task::waker_ref(&waker_flag);
+            let mut cx = Context::from_waker(&waker);
+
+            assert!(
+                fut.as_mut().poll(&mut cx).is_pending(),
+                "async send must remain Pending while budget is exhausted (quick={quick})"
+            );
+            assert!(!woken.load(Ordering::SeqCst));
+
+            // Releasing the first slot must wake the waiting future and let it complete.
+            budget.release();
+            assert!(
+                woken.load(Ordering::SeqCst),
+                "releasing budget must wake parked async sender"
+            );
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+            assert_eq!(budget.queued.load(Ordering::Acquire), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_woken_async_budget_waiter_forwards_wakeup_without_leaking() {
+        let (control, budget, _receiver) = make_control(8, 1);
+        let async_control: ServiceAsyncControl = control.into();
+        async_control
+            .filter_broadcast(TargetSession::All, 1.into(), Bytes::new())
+            .await
+            .unwrap();
+
+        let c1 = async_control.clone();
+        let c2 = async_control.clone();
+        let mut fut1 = Box::pin(async move {
+            c1.filter_broadcast(TargetSession::All, 1.into(), Bytes::new())
+                .await
+        });
+        let mut fut2 = Box::pin(async move {
+            c2.filter_broadcast(TargetSession::All, 1.into(), Bytes::new())
+                .await
+        });
+
+        struct NotifyFlag(Arc<AtomicBool>);
+        impl futures::task::ArcWake for NotifyFlag {
+            fn wake_by_ref(arc_self: &Arc<Self>) {
+                arc_self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let w1_flag = Arc::new(AtomicBool::new(false));
+        let w2_flag = Arc::new(AtomicBool::new(false));
+        let w1_notify = Arc::new(NotifyFlag(w1_flag.clone()));
+        let w2_notify = Arc::new(NotifyFlag(w2_flag.clone()));
+        let w1 = futures::task::waker_ref(&w1_notify);
+        let w2 = futures::task::waker_ref(&w2_notify);
+        let mut cx1 = Context::from_waker(&w1);
+        let mut cx2 = Context::from_waker(&w2);
+
+        assert!(fut1.as_mut().poll(&mut cx1).is_pending());
+        assert!(fut2.as_mut().poll(&mut cx2).is_pending());
+
+        // Release wakes fut1; drop fut1 without re-polling -> fut2 must receive forwarded wakeup.
+        budget.release();
+        assert!(w1_flag.load(Ordering::SeqCst));
+        drop(fut1);
+        assert!(
+            w2_flag.load(Ordering::SeqCst),
+            "dropping a woken waiter must forward wakeup to the next waiter"
+        );
+        assert!(matches!(fut2.as_mut().poll(&mut cx2), Poll::Ready(Ok(()))));
+        assert_eq!(budget.queued.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn closing_service_wakes_parked_async_budget_waiters() {
+        let (sender, _receiver) = priority_mpsc::channel(8);
+        let budget = ServiceTaskBudget::new(1);
+        let closed = Arc::new(AtomicBool::new(false));
+        let control = ServiceControl::new(sender, closed.clone(), budget.clone());
+        let async_control: ServiceAsyncControl = control.into();
+        async_control
+            .filter_broadcast(TargetSession::All, 1.into(), Bytes::new())
+            .await
+            .unwrap();
+
+        let waiter = tokio::spawn(async move {
+            async_control
+                .filter_broadcast(TargetSession::All, 1.into(), Bytes::new())
+                .await
+        });
+        tokio::task::yield_now().await;
+
+        closed.store(true, Ordering::SeqCst);
+        budget.wake_all();
+
+        let res = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("shutdown must wake parked async budget waiters")
+            .unwrap();
+        assert!(matches!(res, Err(SendErrorKind::BrokenPipe)));
     }
 }
