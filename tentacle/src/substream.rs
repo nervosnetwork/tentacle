@@ -1516,7 +1516,9 @@ mod tests {
             None,
             Arc::clone(&closed),
             Arc::new(AtomicUsize::new(0)),
+            SessionConfig::default().send_buffer_size,
         ));
+        let guard_ctx = Arc::clone(&context);
 
         let framed = Framed::new(
             SubstreamInner::Yamux(client_stream),
@@ -1545,25 +1547,43 @@ mod tests {
         // `Framed`'s write buffer while yamux window is 0.
         let window_fill = Bytes::from(vec![0x11; 256 * 1024 - 4]);
         let small_valid = Bytes::from(vec![0x22; 100]);
+        let boom = Bytes::from_static(b"boom");
+        let make_guard = |len: usize| {
+            assert_eq!(
+                guard_ctx.reserve_pending_data(len),
+                crate::context::PendingDataReservation::Reserved
+            );
+            crate::context::PendingDataGuard::new((*guard_ctx).clone(), len)
+        };
+        let window_fill_guard = make_guard(window_fill.len());
         proto_tx
-            .send(ProtocolEvent::Message { data: window_fill })
+            .send(ProtocolEvent::Message {
+                data: window_fill,
+                guard: window_fill_guard,
+            })
             .await
             .unwrap();
         let mut server_stream = tokio::time::timeout(Duration::from_secs(5), server_stream_rx)
             .await
             .expect("server yamux stream accepted")
             .unwrap();
+        let small_valid_guard = make_guard(small_valid.len());
         proto_tx
-            .send(ProtocolEvent::Message { data: small_valid })
+            .send(ProtocolEvent::Message {
+                data: small_valid,
+                guard: small_valid_guard,
+            })
             .await
             .unwrap();
 
         // 2. Trigger local encode error. `poll_close` will return `Pending` while
         // trying to flush the buffered 104-byte valid frame into the full yamux window,
         // yet `ProtocolEvent::Error` must be delivered immediately while close is pending.
+        let boom_guard = make_guard(boom.len());
         proto_tx
             .send(ProtocolEvent::Message {
-                data: Bytes::from_static(b"boom"),
+                data: boom,
+                guard: boom_guard,
             })
             .await
             .unwrap();
