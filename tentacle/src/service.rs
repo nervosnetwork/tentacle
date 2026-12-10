@@ -1,5 +1,5 @@
 use futures::{SinkExt, channel::mpsc, future::poll_fn, prelude::*, stream::StreamExt};
-use log::{debug, error, trace};
+use log::{debug, error, trace, warn};
 use nohash_hasher::IntMap;
 use secio::KeyProvider;
 use std::{
@@ -16,9 +16,9 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use crate::service::helper::Listener;
 use crate::{
     ProtocolId, SessionId,
-    buffer::Buffer,
+    buffer::{Buffer, SendResult},
     channel::{mpsc as priority_mpsc, mpsc::Priority},
-    context::{ServiceContext, SessionContext, SessionController},
+    context::{MessageSendResult, ServiceContext, SessionContext, SessionController},
     error::{DialerErrorKind, ListenErrorKind, ProtocolHandleErrorKind, TransportErrorKind},
     multiaddr::{Multiaddr, Protocol},
     protocol_handle_stream::{
@@ -76,6 +76,7 @@ struct SessionOpenContext {
     target: TargetProtocol,
     meta: SessionMeta,
     service_event_receiver: priority_mpsc::Receiver<SessionEvent>,
+    session_open_ack: futures::channel::oneshot::Receiver<()>,
 }
 
 /// Outcome of resolving `(HandshakeType, quic_config)` at service
@@ -133,13 +134,13 @@ struct InnerService<K> {
 
     before_sends: IntMap<ProtocolId, Box<dyn Fn(bytes::Bytes) -> bytes::Bytes + Send + 'static>>,
 
-    handle_sender: mpsc::Sender<ServiceEventAndError>,
+    handle_sender: Buffer<ServiceEventAndError>,
 
     future_task_sender: mpsc::Sender<BoxedFutureTask>,
 
-    service_proto_handles: IntMap<ProtocolId, mpsc::Sender<ServiceProtocolEvent>>,
+    service_proto_handles: IntMap<ProtocolId, Buffer<ServiceProtocolEvent>>,
 
-    session_proto_handles: HashMap<(SessionId, ProtocolId), mpsc::Sender<SessionProtocolEvent>>,
+    session_proto_handles: HashMap<(SessionId, ProtocolId), Buffer<SessionProtocolEvent>>,
 
     /// Send events to service, clone to session
     session_event_sender: mpsc::Sender<SessionEvent>,
@@ -245,7 +246,7 @@ where
             inner_service: Some(InnerService {
                 protocol_configs,
                 before_sends: HashMap::default(),
-                handle_sender: user_handle_sender,
+                handle_sender: Buffer::new(user_handle_sender),
                 future_task_sender,
                 handshake_type,
                 #[cfg(feature = "quic")]
@@ -306,15 +307,12 @@ where
             Ok((addr, incoming)) => {
                 let listen_address = addr.clone();
 
-                let _ignore = inner
-                    .handle_sender
-                    .send(
-                        ServiceEvent::ListenStarted {
-                            address: listen_address.clone(),
-                        }
-                        .into(),
-                    )
-                    .await;
+                let _ignore = inner.handle_sender.push_and_try_send(
+                    ServiceEvent::ListenStarted {
+                        address: listen_address.clone(),
+                    }
+                    .into(),
+                );
                 #[cfg(feature = "upnp")]
                 if let Some(client) = inner.igd_client.as_mut() {
                     client.register(&listen_address)
@@ -628,15 +626,12 @@ where
 
         let listen_address = listener.listen_addr().clone();
 
-        let _ignore = self
-            .handle_sender
-            .send(
-                ServiceEvent::ListenStarted {
-                    address: listen_address.clone(),
-                }
-                .into(),
-            )
-            .await;
+        let _ignore = self.handle_sender.push_and_try_send(
+            ServiceEvent::ListenStarted {
+                address: listen_address.clone(),
+            }
+            .into(),
+        );
 
         self.listens.insert(listen_address.clone());
 
@@ -778,7 +773,8 @@ where
                 if let Some(session_control) = self.sessions.get(&id) {
                     debug!("init session [{}] level proto [{}] handle", id, proto_id);
                     let (sender, receiver) = mpsc::channel(self.config.session_config.channel_size);
-                    self.session_proto_handles.insert((id, *proto_id), sender);
+                    self.session_proto_handles
+                        .insert((id, *proto_id), Buffer::new(sender));
 
                     let mut stream = SessionProtocolStream::new(
                         handle,
@@ -802,7 +798,40 @@ where
         handles
     }
 
-    async fn handle_message(
+    fn send_message_to_session(
+        handle_sender: &mut Buffer<ServiceEventAndError>,
+        control: &mut SessionController,
+        proto_id: ProtocolId,
+        priority: Priority,
+        data: Bytes,
+        send_buffer_size: usize,
+    ) {
+        if matches!(
+            control.send_protocol_message(priority, proto_id, data),
+            MessageSendResult::Full
+        ) && !control.is_closing()
+        {
+            warn!(
+                "session {:?} unable to send message, \
+                 user allow buffer size: {}, \
+                 current buffer size: {}, queued events: {}, so kill it",
+                control.inner,
+                send_buffer_size,
+                control.inner.pending_data_size(),
+                control.sender.len()
+            );
+            let id = control.inner.id;
+            let _ignore = control.send_close(id);
+            let _ignore = handle_sender.push_and_try_send(
+                ServiceError::SessionBlocked {
+                    session_context: control.inner.clone(),
+                }
+                .into(),
+            );
+        }
+    }
+
+    fn handle_message(
         &mut self,
         target: TargetSession,
         proto_id: ProtocolId,
@@ -813,30 +842,33 @@ where
             Some(function) => function(data),
             None => data,
         };
+        let send_buffer_size = self.config.session_config.send_buffer_size;
 
         match target {
             // Send data to the specified protocol for the specified session.
             TargetSession::Single(id) => {
                 if let Some(control) = self.sessions.get_mut(&id) {
-                    control.inner.incr_pending_data_size(data.len());
-                    let _ignore = control
-                        .send(priority, SessionEvent::ProtocolMessage { proto_id, data })
-                        .await;
+                    Self::send_message_to_session(
+                        &mut self.handle_sender,
+                        control,
+                        proto_id,
+                        priority,
+                        data,
+                        send_buffer_size,
+                    );
                 }
             }
             TargetSession::Multi(iter) => {
                 for id in iter {
                     if let Some(control) = self.sessions.get_mut(&id) {
-                        control.inner.incr_pending_data_size(data.len());
-                        let _ignore = control
-                            .send(
-                                priority,
-                                SessionEvent::ProtocolMessage {
-                                    proto_id,
-                                    data: data.clone(),
-                                },
-                            )
-                            .await;
+                        Self::send_message_to_session(
+                            &mut self.handle_sender,
+                            control,
+                            proto_id,
+                            priority,
+                            data.clone(),
+                            send_buffer_size,
+                        );
                     }
                 }
             }
@@ -849,16 +881,14 @@ where
                         proto_id,
                         data.len()
                     );
-                    control.inner.incr_pending_data_size(data.len());
-                    let _ignore = control
-                        .send(
-                            priority,
-                            SessionEvent::ProtocolMessage {
-                                proto_id,
-                                data: data.clone(),
-                            },
-                        )
-                        .await;
+                    Self::send_message_to_session(
+                        &mut self.handle_sender,
+                        control,
+                        proto_id,
+                        priority,
+                        data.clone(),
+                        send_buffer_size,
+                    );
                 }
             }
             // Broadcast data for a specified protocol.
@@ -870,16 +900,14 @@ where
                     data.len()
                 );
                 for control in self.sessions.values_mut() {
-                    control.inner.incr_pending_data_size(data.len());
-                    let _ignore = control
-                        .send(
-                            priority,
-                            SessionEvent::ProtocolMessage {
-                                proto_id,
-                                data: data.clone(),
-                            },
-                        )
-                        .await;
+                    Self::send_message_to_session(
+                        &mut self.handle_sender,
+                        control,
+                        proto_id,
+                        priority,
+                        data.clone(),
+                        send_buffer_size,
+                    );
                 }
             }
         }
@@ -948,7 +976,7 @@ where
     /// Returns `None` if the session was rejected (duplicate / peer-id
     /// mismatch); otherwise returns a [`SessionOpenContext`] that the caller
     /// uses to perform step 6 (constructing the per-multiplexer session loop).
-    async fn session_open_common(
+    fn session_open_common(
         &mut self,
         remote_pubkey: Option<PublicKey>,
         mut address: Multiaddr,
@@ -970,21 +998,27 @@ where
                 Some(context) => {
                     trace!("Connected to the connected node");
                     if ty.is_outbound() {
-                        let _ignore = self
-                            .handle_sender
-                            .send(ServiceEventAndError::Error(ServiceError::DialerError {
-                                error: DialerErrorKind::RepeatedConnection(context.inner.id),
-                                address,
-                            }))
-                            .await;
+                        let _ignore =
+                            self.handle_sender
+                                .push_and_try_send(ServiceEventAndError::Error(
+                                    ServiceError::DialerError {
+                                        error: DialerErrorKind::RepeatedConnection(
+                                            context.inner.id,
+                                        ),
+                                        address,
+                                    },
+                                ));
                     } else {
-                        let _ignore = self
-                            .handle_sender
-                            .send(ServiceEventAndError::Error(ServiceError::ListenError {
-                                error: ListenErrorKind::RepeatedConnection(context.inner.id),
-                                address: listen_addr.expect("listen address must exist"),
-                            }))
-                            .await;
+                        let _ignore =
+                            self.handle_sender
+                                .push_and_try_send(ServiceEventAndError::Error(
+                                    ServiceError::ListenError {
+                                        error: ListenErrorKind::RepeatedConnection(
+                                            context.inner.id,
+                                        ),
+                                        address: listen_addr.expect("listen address must exist"),
+                                    },
+                                ));
                     }
                     return None;
                 }
@@ -993,13 +1027,14 @@ where
                     if let Some(peer_id) = extract_peer_id(&address) {
                         if key.peer_id() != peer_id {
                             trace!("Peer id not match");
-                            let _ignore = self
-                                .handle_sender
-                                .send(ServiceEventAndError::Error(ServiceError::DialerError {
-                                    error: DialerErrorKind::PeerIdNotMatch,
-                                    address,
-                                }))
-                                .await;
+                            let _ignore =
+                                self.handle_sender
+                                    .push_and_try_send(ServiceEventAndError::Error(
+                                        ServiceError::DialerError {
+                                            error: DialerErrorKind::PeerIdNotMatch,
+                                            address,
+                                        },
+                                    ));
                             return None;
                         }
                     } else {
@@ -1015,6 +1050,12 @@ where
         let pending_data_size = Arc::new(AtomicUsize::new(0));
         let (service_event_sender, service_event_receiver) =
             priority_mpsc::channel(self.config.session_config.channel_size);
+        // Allow up to `channel_size * 8` buffered items per session on the
+        // service side while strictly enforcing `send_buffer_size` bytes:
+        // keeps 0-byte floods tightly bounded in memory without falsely
+        // killing healthy peers during short bursts (e.g. 1024 tiny frames)
+        // when `Session` is briefly preempted on low-core runtimes.
+        let max_service_buffer_len = self.config.session_config.channel_size.saturating_mul(8);
         let session_control = SessionController::new(
             service_event_sender.clone(),
             Arc::new(SessionContext::new(
@@ -1025,6 +1066,8 @@ where
                 session_closed,
                 pending_data_size,
             )),
+            max_service_buffer_len,
+            self.config.session_config.send_buffer_size,
         );
 
         let session_context = session_control.inner.clone();
@@ -1056,9 +1099,8 @@ where
         .keep_buffer(self.config.keep_buffer)
         .service_proto_senders(
             self.service_proto_handles
-                .clone()
-                .into_iter()
-                .map(|(k, v)| (k, Buffer::new(v)))
+                .iter()
+                .map(|(k, v)| (*k, v.clone()))
                 .collect(),
         )
         .session_senders(
@@ -1066,7 +1108,7 @@ where
                 .iter()
                 .filter_map(|((session_id, key), value)| {
                     if *session_id == self.next_session {
-                        Some((*key, Buffer::new(value.clone())))
+                        Some((*key, value.clone()))
                     } else {
                         None
                     }
@@ -1075,30 +1117,29 @@ where
         )
         .session_proto_handles(handles);
 
-        // session open event must be notified first, and then the protocol is enabled
+        // SessionOpen must be delivered before any protocol is enabled on this
+        // session. Enqueue it non-blockingly and pass the acknowledgement
+        // receiver to the spawned session task so InnerService never stalls on
+        // ServiceHandle::handle_event.
         let (tx, rx) = futures::channel::oneshot::channel();
-        let _ignore = self
-            .handle_sender
-            .send(
-                Into::<ServiceEventAndError>::into(ServiceEvent::SessionOpen {
-                    session_context: session_context.clone(),
-                })
-                .wait_response(tx),
-            )
-            .await;
-        // Don't care about it's drop or response
-        let _ignore = rx.await;
+        let _ignore = self.handle_sender.push_and_try_send(
+            Into::<ServiceEventAndError>::into(ServiceEvent::SessionOpen {
+                session_context: session_context.clone(),
+            })
+            .wait_response(tx),
+        );
 
         Some(SessionOpenContext {
             target,
             meta,
             service_event_receiver,
+            session_open_ack: rx,
         })
     }
 
     /// Session open (classic / yamux path)
     #[inline]
-    async fn session_open<H>(
+    fn session_open<H>(
         &mut self,
         mut handle: H,
         remote_pubkey: Option<PublicKey>,
@@ -1108,10 +1149,7 @@ where
     ) where
         H: AsyncRead + AsyncWrite + Send + 'static + Unpin,
     {
-        let ctx = match self
-            .session_open_common(remote_pubkey, address, ty, listen_addr)
-            .await
-        {
+        let ctx = match self.session_open_common(remote_pubkey, address, ty, listen_addr) {
             Some(c) => c,
             None => {
                 // Rejected (duplicate / peer-id mismatch); ensure the byte
@@ -1131,13 +1169,22 @@ where
             self.future_task_sender.clone(),
         );
 
-        if ty.is_outbound() {
-            self.open_target_protocols(&mut session, ctx.target, |s, name| {
-                s.open_proto_stream(name)
-            });
-        }
+        let target_proto_names = if ty.is_outbound() {
+            self.collect_target_protocol_names(ctx.target)
+        } else {
+            Vec::new()
+        };
 
-        crate::runtime::spawn(session.for_each(|_| future::ready(())));
+        let session_open_ack = ctx.session_open_ack;
+        crate::runtime::spawn(async move {
+            // Don't care about its drop or response, only that SessionOpen
+            // completes before protocol streams are opened or polled.
+            let _ignore = session_open_ack.await;
+            for name in target_proto_names {
+                session.open_proto_stream(&name);
+            }
+            session.for_each(|_| future::ready(())).await;
+        });
     }
 
     /// Session open (QUIC path).
@@ -1147,7 +1194,7 @@ where
     /// and starts a [`crate::quic::session::QuicSession`] loop instead of the
     /// yamux-backed [`Session`].
     #[cfg(feature = "quic")]
-    async fn quic_session_open(
+    fn quic_session_open(
         &mut self,
         quic_handshake: crate::quic::session::QuicHandshake,
         remote_pubkey: PublicKey,
@@ -1155,16 +1202,14 @@ where
         ty: SessionType,
         listen_addr: Option<Multiaddr>,
     ) {
-        let ctx = match self
-            .session_open_common(Some(remote_pubkey.clone()), address, ty, listen_addr)
-            .await
-        {
-            Some(c) => c,
-            None => {
-                quic_handshake.connection().close(0u32.into(), b"rejected");
-                return;
-            }
-        };
+        let ctx =
+            match self.session_open_common(Some(remote_pubkey.clone()), address, ty, listen_addr) {
+                Some(c) => c,
+                None => {
+                    quic_handshake.connection().close(0u32.into(), b"rejected");
+                    return;
+                }
+            };
 
         let (conn, _pubkey) = quic_handshake.into_inner();
         let mut session = QuicSession::new(
@@ -1176,50 +1221,51 @@ where
             self.future_task_sender.clone(),
         );
 
-        if ty.is_outbound() {
-            self.open_target_protocols(&mut session, ctx.target, |s, name| {
-                s.open_proto_stream(name)
-            });
-        }
+        let target_proto_names = if ty.is_outbound() {
+            self.collect_target_protocol_names(ctx.target)
+        } else {
+            Vec::new()
+        };
 
-        crate::runtime::spawn(session.for_each(|_| future::ready(())));
+        let session_open_ack = ctx.session_open_ack;
+        crate::runtime::spawn(async move {
+            let _ignore = session_open_ack.await;
+            for name in target_proto_names {
+                session.open_proto_stream(&name);
+            }
+            session.for_each(|_| future::ready(())).await;
+        });
     }
 
     #[inline]
-    fn open_target_protocols<S>(
-        &self,
-        session: &mut S,
-        target: TargetProtocol,
-        mut opener: impl FnMut(&mut S, &str),
-    ) {
+    fn collect_target_protocol_names(&self, target: TargetProtocol) -> Vec<String> {
         match target {
-            TargetProtocol::All => {
-                self.protocol_configs
-                    .values()
-                    .for_each(|meta| opener(session, &meta.name()));
-            }
-            TargetProtocol::Single(proto_id) => {
-                if let Some(meta) = self.protocol_configs.get(&proto_id) {
-                    opener(session, &meta.name());
-                }
-            }
+            TargetProtocol::All => self
+                .protocol_configs
+                .values()
+                .map(|meta| meta.name())
+                .collect(),
+            TargetProtocol::Single(proto_id) => self
+                .protocol_configs
+                .get(&proto_id)
+                .map(|meta| vec![meta.name()])
+                .unwrap_or_default(),
             TargetProtocol::Filter(filter) => self
                 .protocol_configs
                 .iter()
                 .filter(|(id, _)| filter(id))
-                .for_each(|(_, meta)| opener(session, &meta.name())),
+                .map(|(_, meta)| meta.name())
+                .collect(),
         }
     }
 
     /// Close the specified session, clean up the handle
     #[inline]
-    async fn session_close(&mut self, id: SessionId, source: Source) {
+    fn session_close(&mut self, id: SessionId, source: Source) {
         if source == Source::External {
             if let Some(control) = self.sessions.get_mut(&id) {
                 debug!("try close service session [{}] ", id);
-                let _ignore = control
-                    .send(Priority::High, SessionEvent::SessionClose { id })
-                    .await;
+                let _ignore = control.send_close(id);
             }
             return;
         }
@@ -1229,39 +1275,33 @@ where
         // clean session proto handles sender
         self.session_proto_handles.retain(|key, _| id != key.0);
 
-        if let Some(session_control) = self.sessions.remove(&id) {
+        if let Some(mut session_control) = self.sessions.remove(&id) {
+            session_control.clear_buffered_messages();
             // Service handle processing flow
-            let _ignore = self
-                .handle_sender
-                .send(
-                    ServiceEvent::SessionClose {
-                        session_context: session_control.inner,
-                    }
-                    .into(),
-                )
-                .await;
+            let _ignore = self.handle_sender.push_and_try_send(
+                ServiceEvent::SessionClose {
+                    session_context: session_control.inner,
+                }
+                .into(),
+            );
         }
     }
 
     /// Open the handle corresponding to the protocol
     #[inline]
-    async fn protocol_open(&mut self, id: SessionId, proto_id: ProtocolId) {
+    fn protocol_open(&mut self, id: SessionId, proto_id: ProtocolId) {
         if let Some(control) = self.sessions.get_mut(&id) {
             debug!("try open session [{}] proto [{}]", id, proto_id);
-            let _ignore = control
-                .send(Priority::High, SessionEvent::ProtocolOpen { proto_id })
-                .await;
+            let _ignore = control.send_control(SessionEvent::ProtocolOpen { proto_id });
         }
     }
 
     /// Protocol stream is closed, clean up data
     #[inline]
-    async fn protocol_close(&mut self, session_id: SessionId, proto_id: ProtocolId) {
+    fn protocol_close(&mut self, session_id: SessionId, proto_id: ProtocolId) {
         if let Some(control) = self.sessions.get_mut(&session_id) {
             debug!("try close session [{}] proto [{}]", session_id, proto_id);
-            let _ignore = control
-                .send(Priority::High, SessionEvent::ProtocolClose { proto_id })
-                .await;
+            let _ignore = control.send_control(SessionEvent::ProtocolClose { proto_id });
         }
     }
 
@@ -1278,7 +1318,8 @@ where
             if let ProtocolHandle::Callback(handle) = meta.service_handle() {
                 debug!("init service level [{}] proto handle", proto_id);
                 let (sender, receiver) = mpsc::channel(self.config.session_config.channel_size);
-                self.service_proto_handles.insert(*proto_id, sender);
+                self.service_proto_handles
+                    .insert(*proto_id, Buffer::new(sender));
 
                 let mut stream = ServiceProtocolStream::new(
                     handle,
@@ -1306,7 +1347,7 @@ where
     /// When listen update, call here
     #[cfg(not(target_family = "wasm"))]
     #[inline]
-    async fn try_update_listens(&mut self) {
+    fn try_update_listens(&mut self) {
         #[cfg(feature = "upnp")]
         if let Some(client) = self.igd_client.as_mut() {
             client.process_only_leases_support()
@@ -1321,66 +1362,56 @@ where
 
         let _ignore = self
             .handle_sender
-            .send(ServiceEventAndError::Update {
+            .push_and_try_send(ServiceEventAndError::Update {
                 listen_addrs: new_listens.clone(),
-            })
-            .await;
+            });
 
         for (proto_id, sender) in self.service_proto_handles.iter_mut() {
-            if sender
-                .send(ServiceProtocolEvent::Update {
+            if matches!(
+                sender.push_and_try_send(ServiceProtocolEvent::Update {
                     listen_addrs: new_listens.clone(),
-                })
-                .await
-                .is_err()
-            {
-                let _ignore = self
-                    .handle_sender
-                    .send(
-                        ServiceError::ProtocolHandleError {
-                            proto_id: *proto_id,
-                            error: ProtocolHandleErrorKind::AbnormallyClosed(None),
-                        }
-                        .into(),
-                    )
-                    .await;
+                }),
+                SendResult::Disconnect
+            ) {
+                let _ignore = self.handle_sender.push_and_try_send(
+                    ServiceError::ProtocolHandleError {
+                        proto_id: *proto_id,
+                        error: ProtocolHandleErrorKind::AbnormallyClosed(None),
+                    }
+                    .into(),
+                );
                 error = true;
             }
         }
 
         for ((session_id, proto_id), sender) in self.session_proto_handles.iter_mut() {
-            if sender
-                .send(SessionProtocolEvent::Update {
+            if matches!(
+                sender.push_and_try_send(SessionProtocolEvent::Update {
                     listen_addrs: new_listens.clone(),
-                })
-                .await
-                .is_err()
-            {
+                }),
+                SendResult::Disconnect
+            ) {
                 error = true;
-                let _ignore = self
-                    .handle_sender
-                    .send(
-                        ServiceError::ProtocolHandleError {
-                            proto_id: *proto_id,
-                            error: ProtocolHandleErrorKind::AbnormallyClosed(Some(*session_id)),
-                        }
-                        .into(),
-                    )
-                    .await;
+                let _ignore = self.handle_sender.push_and_try_send(
+                    ServiceError::ProtocolHandleError {
+                        proto_id: *proto_id,
+                        error: ProtocolHandleErrorKind::AbnormallyClosed(Some(*session_id)),
+                    }
+                    .into(),
+                );
             }
         }
 
         if error {
             // if handle panic, close service
-            self.handle_service_task(ServiceTask::Shutdown(false), Priority::High)
-                .await;
+            self.handle_service_task(ServiceTask::Shutdown(false), Priority::High);
         }
     }
 
     /// Handling various events uploaded by the session
-    async fn handle_session_event(&mut self, event: SessionEvent) {
+    fn handle_session_event(&mut self, event: SessionEvent) {
         match event {
-            SessionEvent::SessionClose { id } => self.session_close(id, Source::Internal).await,
+            SessionEvent::SessionClose { id } => self.session_close(id, Source::Internal),
             SessionEvent::HandshakeSuccess {
                 handle,
                 public_key,
@@ -1392,8 +1423,7 @@ where
                     self.state.decrease();
                 }
                 if !self.reached_max_connection_limit() {
-                    self.session_open(handle, public_key, address, ty, listen_address)
-                        .await;
+                    self.session_open(handle, public_key, address, ty, listen_address);
                 }
             }
             #[cfg(feature = "quic")]
@@ -1408,8 +1438,7 @@ where
                         accepted.address,
                         accepted.ty,
                         accepted.listen_address,
-                    )
-                    .await;
+                    );
                 } else {
                     accepted
                         .session
@@ -1421,16 +1450,13 @@ where
                 if ty.is_outbound() {
                     self.state.decrease();
                     self.dial_protocols.remove(&address);
-                    let _ignore = self
-                        .handle_sender
-                        .send(
-                            ServiceError::DialerError {
-                                address,
-                                error: DialerErrorKind::HandshakeError(error),
-                            }
-                            .into(),
-                        )
-                        .await;
+                    let _ignore = self.handle_sender.push_and_try_send(
+                        ServiceError::DialerError {
+                            address,
+                            error: DialerErrorKind::HandshakeError(error),
+                        }
+                        .into(),
+                    );
                 }
             }
             SessionEvent::ProtocolMessage { .. }
@@ -1438,16 +1464,13 @@ where
             | SessionEvent::ProtocolClose { .. } => unreachable!(),
             SessionEvent::ProtocolSelectError { id, proto_name } => {
                 if let Some(session_control) = self.sessions.get(&id) {
-                    let _ignore = self
-                        .handle_sender
-                        .send(
-                            ServiceError::ProtocolSelectError {
-                                proto_name,
-                                session_context: Arc::clone(&session_control.inner),
-                            }
-                            .into(),
-                        )
-                        .await;
+                    let _ignore = self.handle_sender.push_and_try_send(
+                        ServiceError::ProtocolSelectError {
+                            proto_name,
+                            session_context: Arc::clone(&session_control.inner),
+                        }
+                        .into(),
+                    );
                 }
             }
             SessionEvent::ProtocolError {
@@ -1455,54 +1478,44 @@ where
                 proto_id,
                 error,
             } => {
-                let _ignore = self
-                    .handle_sender
-                    .send(
-                        ServiceError::ProtocolError {
-                            id,
-                            proto_id,
-                            error,
-                        }
-                        .into(),
-                    )
-                    .await;
+                let _ignore = self.handle_sender.push_and_try_send(
+                    ServiceError::ProtocolError {
+                        id,
+                        proto_id,
+                        error,
+                    }
+                    .into(),
+                );
             }
             SessionEvent::DialError { address, error } => {
                 self.state.decrease();
                 self.dial_protocols.remove(&address);
-                let _ignore = self
-                    .handle_sender
-                    .send(
-                        ServiceError::DialerError {
-                            address,
-                            error: DialerErrorKind::TransportError(error),
-                        }
-                        .into(),
-                    )
-                    .await;
+                let _ignore = self.handle_sender.push_and_try_send(
+                    ServiceError::DialerError {
+                        address,
+                        error: DialerErrorKind::TransportError(error),
+                    }
+                    .into(),
+                );
             }
             #[cfg(not(target_family = "wasm"))]
             SessionEvent::ListenError { address, error } => {
-                let _ignore = self
-                    .handle_sender
-                    .send(
-                        ServiceError::ListenError {
-                            address: address.clone(),
-                            error: ListenErrorKind::TransportError(error),
-                        }
-                        .into(),
-                    )
-                    .await;
+                let _ignore = self.handle_sender.push_and_try_send(
+                    ServiceError::ListenError {
+                        address: address.clone(),
+                        error: ListenErrorKind::TransportError(error),
+                    }
+                    .into(),
+                );
                 if self.listens.remove(&address) {
                     #[cfg(feature = "upnp")]
                     if let Some(ref mut client) = self.igd_client {
                         client.remove(&address);
                     }
-                    self.try_update_listens().await;
+                    self.try_update_listens();
                     let _ignore = self
                         .handle_sender
-                        .send(ServiceEvent::ListenClose { address }.into())
-                        .await;
+                        .push_and_try_send(ServiceEvent::ListenClose { address }.into());
                 } else {
                     // try start listen error
                     self.state.decrease();
@@ -1510,29 +1523,23 @@ where
             }
             SessionEvent::SessionTimeout { id } => {
                 if let Some(session_control) = self.sessions.get(&id) {
-                    let _ignore = self
-                        .handle_sender
-                        .send(
-                            ServiceError::SessionTimeout {
-                                session_context: Arc::clone(&session_control.inner),
-                            }
-                            .into(),
-                        )
-                        .await;
+                    let _ignore = self.handle_sender.push_and_try_send(
+                        ServiceError::SessionTimeout {
+                            session_context: Arc::clone(&session_control.inner),
+                        }
+                        .into(),
+                    );
                 }
             }
             SessionEvent::MuxerError { id, error } => {
                 if let Some(session_control) = self.sessions.get(&id) {
-                    let _ignore = self
-                        .handle_sender
-                        .send(
-                            ServiceError::MuxerError {
-                                session_context: Arc::clone(&session_control.inner),
-                                error,
-                            }
-                            .into(),
-                        )
-                        .await;
+                    let _ignore = self.handle_sender.push_and_try_send(
+                        ServiceError::MuxerError {
+                            session_context: Arc::clone(&session_control.inner),
+                            error,
+                        }
+                        .into(),
+                    );
                 }
             }
             #[cfg(not(target_family = "wasm"))]
@@ -1540,15 +1547,12 @@ where
                 listen_address,
                 incoming,
             } => {
-                let _ignore = self
-                    .handle_sender
-                    .send(
-                        ServiceEvent::ListenStarted {
-                            address: listen_address.clone(),
-                        }
-                        .into(),
-                    )
-                    .await;
+                let _ignore = self.handle_sender.push_and_try_send(
+                    ServiceEvent::ListenStarted {
+                        address: listen_address.clone(),
+                    }
+                    .into(),
+                );
                 let clear_addr = listen_address
                     .into_iter()
                     .map(|p| {
@@ -1561,7 +1565,7 @@ where
                     .collect::<Multiaddr>();
                 self.listens.insert(clear_addr);
                 self.state.decrease();
-                self.try_update_listens().await;
+                self.try_update_listens();
                 #[cfg(feature = "upnp")]
                 if let Some(client) = self.igd_client.as_mut() {
                     client.register(&listen_address)
@@ -1571,25 +1575,22 @@ where
                 }
             }
             SessionEvent::ProtocolHandleError { error, proto_id } => {
-                let _ignore = self
-                    .handle_sender
-                    .send(ServiceError::ProtocolHandleError { error, proto_id }.into())
-                    .await;
+                let _ignore = self.handle_sender.push_and_try_send(
+                    ServiceError::ProtocolHandleError { error, proto_id }.into(),
+                );
                 // if handle panic, close service
-                self.handle_service_task(ServiceTask::Shutdown(false), Priority::High)
-                    .await;
+                self.handle_service_task(ServiceTask::Shutdown(false), Priority::High);
             }
             SessionEvent::ChangeState { id, .. } => {
-                if let Some(session) = self.sessions.get(&id) {
-                    let _ignore = self
-                        .handle_sender
-                        .send(
-                            ServiceError::SessionBlocked {
-                                session_context: session.inner.clone(),
-                            }
-                            .into(),
-                        )
-                        .await;
+                if let Some(session) = self.sessions.get(&id)
+                    && !session.is_closing()
+                {
+                    let _ignore = self.handle_sender.push_and_try_send(
+                        ServiceError::SessionBlocked {
+                            session_context: session.inner.clone(),
+                        }
+                        .into(),
+                    );
                 }
             }
             _ => (),
@@ -1598,14 +1599,14 @@ where
 
     /// Handling various tasks sent externally
     #[allow(clippy::needless_collect)]
-    async fn handle_service_task(&mut self, event: ServiceTask, priority: Priority) {
+    fn handle_service_task(&mut self, event: ServiceTask, priority: Priority) {
         match event {
             ServiceTask::ProtocolMessage {
                 target,
                 proto_id,
                 data,
             } => {
-                self.handle_message(target, proto_id, priority, data).await;
+                self.handle_message(target, proto_id, priority, data);
             }
             ServiceTask::Dial { address, target } => {
                 if !(self.dial_protocols.contains_key(&address)
@@ -1622,16 +1623,13 @@ where
                         .unwrap_or_default())
                 {
                     if let Err(e) = self.dial_inner(address.clone(), target) {
-                        let _ignore = self
-                            .handle_sender
-                            .send(
-                                ServiceError::DialerError {
-                                    address,
-                                    error: DialerErrorKind::TransportError(e),
-                                }
-                                .into(),
-                            )
-                            .await;
+                        let _ignore = self.handle_sender.push_and_try_send(
+                            ServiceError::DialerError {
+                                address,
+                                error: DialerErrorKind::TransportError(e),
+                            }
+                            .into(),
+                        );
                     }
                 }
             }
@@ -1648,16 +1646,13 @@ where
                     .collect::<Multiaddr>();
                 if !self.listens.contains(&clear_addr) {
                     if let Err(e) = self.listen_inner(address.clone()) {
-                        let _ignore = self
-                            .handle_sender
-                            .send(
-                                ServiceError::ListenError {
-                                    address,
-                                    error: ListenErrorKind::TransportError(e),
-                                }
-                                .into(),
-                            )
-                            .await;
+                        let _ignore = self.handle_sender.push_and_try_send(
+                            ServiceError::ListenError {
+                                address,
+                                error: ListenErrorKind::TransportError(e),
+                            }
+                            .into(),
+                        );
                     }
                 }
             }
@@ -1679,7 +1674,7 @@ where
                 self.handshake(raw_session, ty, remote_address, listen_addr);
             }
             ServiceTask::Disconnect { session_id } => {
-                self.session_close(session_id, Source::External).await
+                self.session_close(session_id, Source::External)
             }
             ServiceTask::FutureTask { task } => {
                 self.send_future_task(task);
@@ -1692,15 +1687,13 @@ where
                 // TODO: if not contains should call handle_error let user know
                 if let Some(sender) = self.service_proto_handles.get_mut(&proto_id) {
                     let _ignore = sender
-                        .send(ServiceProtocolEvent::SetNotify { interval, token })
-                        .await;
+                        .push_and_try_send(ServiceProtocolEvent::SetNotify { interval, token });
                 }
             }
             ServiceTask::RemoveProtocolNotify { proto_id, token } => {
                 if let Some(sender) = self.service_proto_handles.get_mut(&proto_id) {
-                    let _ignore = sender
-                        .send(ServiceProtocolEvent::RemoveNotify { token })
-                        .await;
+                    let _ignore =
+                        sender.push_and_try_send(ServiceProtocolEvent::RemoveNotify { token });
                 }
             }
             ServiceTask::SetProtocolSessionNotify {
@@ -1712,8 +1705,7 @@ where
                 // TODO: if not contains should call handle_error let user know
                 if let Some(sender) = self.session_proto_handles.get_mut(&(session_id, proto_id)) {
                     let _ignore = sender
-                        .send(SessionProtocolEvent::SetNotify { interval, token })
-                        .await;
+                        .push_and_try_send(SessionProtocolEvent::SetNotify { interval, token });
                 }
             }
             ServiceTask::RemoveProtocolSessionNotify {
@@ -1722,9 +1714,8 @@ where
                 token,
             } => {
                 if let Some(sender) = self.session_proto_handles.get_mut(&(session_id, proto_id)) {
-                    let _ignore = sender
-                        .send(SessionProtocolEvent::RemoveNotify { token })
-                        .await;
+                    let _ignore =
+                        sender.push_and_try_send(SessionProtocolEvent::RemoveNotify { token });
                 }
             }
             ServiceTask::ProtocolOpen { session_id, target } => match target {
@@ -1734,34 +1725,30 @@ where
                     {
                         let ids = self.protocol_configs.keys().copied().collect::<Vec<_>>();
                         for id in ids {
-                            self.protocol_open(session_id, id).await
+                            self.protocol_open(session_id, id)
                         }
                     }
                 }
-                TargetProtocol::Single(id) => self.protocol_open(session_id, id).await,
+                TargetProtocol::Single(id) => self.protocol_open(session_id, id),
                 TargetProtocol::Filter(filter) => {
                     let ids = self.protocol_configs.keys().copied().collect::<Vec<_>>();
                     for id in ids.into_iter().filter(filter) {
-                        self.protocol_open(session_id, id).await
+                        self.protocol_open(session_id, id)
                     }
                 }
             },
             ServiceTask::ProtocolClose {
                 session_id,
                 proto_id,
-            } => self.protocol_close(session_id, proto_id).await,
+            } => self.protocol_close(session_id, proto_id),
             ServiceTask::Shutdown(quick) => {
                 self.state.pre_shutdown();
 
-                let mut events = futures::stream::iter(
-                    self.listens
-                        .drain()
-                        .map(|address| ServiceEvent::ListenClose { address }.into())
-                        .collect::<Vec<_>>(),
-                )
-                .map(Ok);
-
-                let _ignore = self.handle_sender.send_all(&mut events).await;
+                for address in self.listens.drain() {
+                    let _ignore = self
+                        .handle_sender
+                        .push_and_try_send(ServiceEvent::ListenClose { address }.into());
+                }
 
                 // clear upnp register
                 #[cfg(all(not(target_family = "wasm"), feature = "upnp"))]
@@ -1780,19 +1767,76 @@ where
 
                     // don't care about any session action
                     for i in sessions {
-                        self.session_close(i, Source::Internal).await
+                        self.session_close(i, Source::Internal)
                     }
                 } else {
                     for i in sessions {
-                        self.session_close(i, Source::External).await
+                        self.session_close(i, Source::External)
                     }
                 }
             }
         }
     }
 
+    #[inline]
+    fn has_pending_outbound(&self) -> bool {
+        !self.handle_sender.is_empty()
+            || self.service_proto_handles.values().any(|b| !b.is_empty())
+            || self.session_proto_handles.values().any(|b| !b.is_empty())
+            || self.sessions.values().any(|s| !s.is_empty())
+    }
+
+    fn poll_flush_outbound(
+        handle_sender: &mut Buffer<ServiceEventAndError>,
+        service_proto_handles: &mut IntMap<ProtocolId, Buffer<ServiceProtocolEvent>>,
+        session_proto_handles: &mut HashMap<(SessionId, ProtocolId), Buffer<SessionProtocolEvent>>,
+        sessions: &mut IntMap<SessionId, SessionController>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        if !handle_sender.is_empty() {
+            let _ignore = handle_sender.try_send(cx);
+        }
+        for sender in service_proto_handles.values_mut() {
+            if !sender.is_empty() {
+                let _ignore = sender.try_send(cx);
+            }
+        }
+        for sender in session_proto_handles.values_mut() {
+            if !sender.is_empty() {
+                let _ignore = sender.try_send(cx);
+            }
+        }
+        for control in sessions.values_mut() {
+            if !control.is_empty() {
+                let _ignore = control.try_send(cx);
+            }
+        }
+        if !handle_sender.is_empty()
+            || service_proto_handles.values().any(|b| !b.is_empty())
+            || session_proto_handles.values().any(|b| !b.is_empty())
+            || sessions.values().any(|s| !s.is_empty())
+        {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    }
+
     #[cold]
     async fn wait_handle_poll(&mut self) {
+        // Wake any ServiceHandle callback blocked on service_task_receiver so it
+        // can finish and drain any buffered ServiceEvent/ServiceError items
+        // (e.g. ListenClose / SessionClose) before handle_sender is closed.
+        self.service_task_receiver.close();
+        self.session_event_receiver.close();
+        if !self.handle_sender.is_empty() {
+            poll_fn(|cx| match self.handle_sender.try_send(cx) {
+                SendResult::Pending => std::task::Poll::Pending,
+                SendResult::Ok | SendResult::Disconnect => std::task::Poll::Ready(()),
+            })
+            .await;
+        }
+        self.shutdown.store(true, Ordering::SeqCst);
         // close user handle first
         self.handle_sender.close_channel();
         for (sender, handle) in self.wait_handle.split_off(0) {
@@ -1806,25 +1850,158 @@ where
 
     /// start service
     pub async fn run(&mut self) {
+        enum RunAction {
+            Flushed,
+            SessionEvent(SessionEvent),
+            ServiceTask(Priority, ServiceTask),
+            Closed,
+        }
+
         loop {
             if self.listens.is_empty() && self.state.is_shutdown() && self.sessions.is_empty() {
                 debug!("shutdown because all state is empty head");
-                self.shutdown.store(true, Ordering::SeqCst);
                 self.wait_handle_poll().await;
                 break;
             }
 
             poll_fn(crate::runtime::poll_proceed).await;
+            #[cfg(feature = "tokio-runtime")]
+            if self.sessions.values().any(|s| !s.is_empty()) {
+                // Give Session tasks a scheduling turn to drain `service_event_receiver`
+                // before pulling more `ServiceTask`s on low-core runtimes.
+                tokio::task::yield_now().await;
+            }
             #[cfg(not(target_family = "wasm"))]
-            self.try_update_listens().await;
-            tokio::select! {
-                Some(event) = self.session_event_receiver.next() => {
-                    self.handle_session_event(event).await
-                },
-                Some((priority, task)) = self.service_task_receiver.next() => {
-                    self.handle_service_task(task, priority).await
+            self.try_update_listens();
+            let has_pending = self.has_pending_outbound();
+            let action = {
+                let handle_sender = &mut self.handle_sender;
+                let service_proto_handles = &mut self.service_proto_handles;
+                let session_proto_handles = &mut self.session_proto_handles;
+                let sessions = &mut self.sessions;
+                let session_event_receiver = &mut self.session_event_receiver;
+                let service_task_receiver = &mut self.service_task_receiver;
+
+                tokio::select! {
+                    biased;
+                    _ = poll_fn(|cx| {
+                        Self::poll_flush_outbound(
+                            handle_sender,
+                            service_proto_handles,
+                            session_proto_handles,
+                            sessions,
+                            cx,
+                        )
+                    }), if has_pending => RunAction::Flushed,
+                    Some(event) = session_event_receiver.next() => {
+                        RunAction::SessionEvent(event)
+                    },
+                    Some((priority, task)) = service_task_receiver.next() => {
+                        RunAction::ServiceTask(priority, task)
+                    },
+                    else => RunAction::Closed,
+                }
+            };
+
+            match action {
+                RunAction::Flushed => {}
+                RunAction::SessionEvent(event) => self.handle_session_event(event),
+                RunAction::ServiceTask(priority, task) => self.handle_service_task(task, priority),
+                RunAction::Closed => {
+                    debug!("shutdown because all channels closed");
+                    self.wait_handle_poll().await;
+                    break;
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod broadcast_limit_tests {
+    use super::*;
+    use futures::executor::block_on;
+
+    fn make_controller(
+        id: usize,
+        channel_size: usize,
+        send_buffer_size: usize,
+    ) -> (SessionController, priority_mpsc::Receiver<SessionEvent>) {
+        let (tx, rx) = priority_mpsc::channel(channel_size);
+        let ctx = Arc::new(SessionContext::new(
+            SessionId::new(id),
+            "/ip4/127.0.0.1/tcp/1234".parse().unwrap(),
+            SessionType::Inbound,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        (
+            SessionController::new(tx, ctx, channel_size, send_buffer_size),
+            rx,
+        )
+    }
+
+    #[test]
+    fn test_broadcast_refuses_full_recipient_closes_it_and_delivers_to_healthy_peer() {
+        let send_buffer_size = 100;
+        let channel_size = 4;
+        let (handle_tx, mut handle_rx) = mpsc::channel(16);
+        let mut handle_sender = Buffer::new(handle_tx);
+
+        let (mut full_peer, mut full_rx) = make_controller(1, channel_size, send_buffer_size);
+        let (mut healthy_peer, mut healthy_rx) = make_controller(2, channel_size, send_buffer_size);
+
+        // Pre-fill `full_peer` to 80 bytes out of 100 while its receiver is paused.
+        InnerService::<secio::NoopKeyProvider>::send_message_to_session(
+            &mut handle_sender,
+            &mut full_peer,
+            ProtocolId::new(1),
+            Priority::Normal,
+            Bytes::from(vec![1u8; 80]),
+            send_buffer_size,
+        );
+        assert_eq!(full_peer.inner.pending_data_size(), 80);
+
+        // Broadcast a 40-byte payload to both peers.
+        let payload = Bytes::from(vec![2u8; 40]);
+        for ctrl in [&mut full_peer, &mut healthy_peer] {
+            InnerService::<secio::NoopKeyProvider>::send_message_to_session(
+                &mut handle_sender,
+                ctrl,
+                ProtocolId::new(1),
+                Priority::Normal,
+                payload.clone(),
+                send_buffer_size,
+            );
+        }
+
+        // Full recipient refused the 40-byte frame (no extra pending bytes),
+        // marked itself closing, queued high-priority SessionClose, and emitted SessionBlocked.
+        assert_eq!(full_peer.inner.pending_data_size(), 80);
+        assert!(full_peer.is_closing());
+        let (prio, first_full_event) = block_on(full_rx.next()).unwrap();
+        assert!(prio.is_high());
+        assert!(matches!(
+            first_full_event,
+            SessionEvent::SessionClose { id } if id == SessionId::new(1)
+        ));
+        let err = block_on(handle_rx.next()).unwrap();
+        assert!(matches!(
+            err,
+            ServiceEventAndError::Error(ServiceError::SessionBlocked { session_context })
+                if session_context.id == SessionId::new(1)
+        ));
+
+        // Healthy recipient still received the broadcast message unaffected.
+        assert!(!healthy_peer.is_closing());
+        assert_eq!(healthy_peer.inner.pending_data_size(), 40);
+        let (prio, healthy_event) = block_on(healthy_rx.next()).unwrap();
+        assert!(!prio.is_high());
+        assert!(matches!(
+            healthy_event,
+            SessionEvent::ProtocolMessage { proto_id, data }
+                if proto_id == ProtocolId::new(1) && data == payload
+        ));
     }
 }

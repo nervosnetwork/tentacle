@@ -14,6 +14,13 @@ pub enum SendResult {
     Disconnect,
 }
 
+pub enum BoundedSendResult<T> {
+    Ok,
+    Pending,
+    Full(T),
+    Disconnect(T),
+}
+
 pub struct PriorityBuffer<T> {
     sender: PrioritySender<T>,
     high_buffer: VecDeque<T>,
@@ -37,8 +44,128 @@ impl<T> PriorityBuffer<T> {
         self.normal_buffer.push_back(item)
     }
 
+    pub fn push_high_and_try_send_with_drop(
+        &mut self,
+        item: T,
+        mut on_drop: impl FnMut(T),
+    ) -> SendResult {
+        if self.high_buffer.is_empty() {
+            match self.sender.try_quick_send(item) {
+                Ok(()) => return SendResult::Ok,
+                Err(e) => {
+                    if e.is_full() {
+                        self.high_buffer.push_back(e.into_inner());
+                        return SendResult::Pending;
+                    } else {
+                        on_drop(e.into_inner());
+                        self.clear_with(on_drop);
+                        return SendResult::Disconnect;
+                    }
+                }
+            }
+        }
+        self.high_buffer.push_back(item);
+        SendResult::Pending
+    }
+
+    pub fn push_high_front_and_try_send_with_drop(
+        &mut self,
+        item: T,
+        mut on_drop: impl FnMut(T),
+    ) -> SendResult {
+        if self.high_buffer.is_empty() {
+            match self.sender.try_quick_send(item) {
+                Ok(()) => return SendResult::Ok,
+                Err(e) => {
+                    if e.is_full() {
+                        self.high_buffer.push_front(e.into_inner());
+                        return SendResult::Pending;
+                    } else {
+                        on_drop(e.into_inner());
+                        self.clear_with(on_drop);
+                        return SendResult::Disconnect;
+                    }
+                }
+            }
+        }
+        self.high_buffer.push_front(item);
+        SendResult::Pending
+    }
+
+    pub fn push_high_and_try_send_bounded(
+        &mut self,
+        item: T,
+        max_buffered: usize,
+        mut on_drop: impl FnMut(T),
+    ) -> BoundedSendResult<T> {
+        if self.high_buffer.is_empty() {
+            match self.sender.try_quick_send(item) {
+                Ok(()) => return BoundedSendResult::Ok,
+                Err(e) => {
+                    if e.is_full() {
+                        if max_buffered > 0 {
+                            self.high_buffer.push_back(e.into_inner());
+                            return BoundedSendResult::Pending;
+                        }
+                        return BoundedSendResult::Full(e.into_inner());
+                    } else {
+                        self.clear_with(&mut on_drop);
+                        return BoundedSendResult::Disconnect(e.into_inner());
+                    }
+                }
+            }
+        }
+        if self.high_buffer.len() < max_buffered {
+            self.high_buffer.push_back(item);
+            BoundedSendResult::Pending
+        } else {
+            BoundedSendResult::Full(item)
+        }
+    }
+
+    pub fn push_normal_and_try_send_bounded(
+        &mut self,
+        item: T,
+        max_buffered: usize,
+        mut on_drop: impl FnMut(T),
+    ) -> BoundedSendResult<T> {
+        if self.high_buffer.is_empty() && self.normal_buffer.is_empty() {
+            match self.sender.try_send(item) {
+                Ok(()) => return BoundedSendResult::Ok,
+                Err(e) => {
+                    if e.is_full() {
+                        if max_buffered > 0 {
+                            self.normal_buffer.push_back(e.into_inner());
+                            return BoundedSendResult::Pending;
+                        }
+                        return BoundedSendResult::Full(e.into_inner());
+                    } else {
+                        self.clear_with(&mut on_drop);
+                        return BoundedSendResult::Disconnect(e.into_inner());
+                    }
+                }
+            }
+        }
+        if self.normal_buffer.len() < max_buffered {
+            self.normal_buffer.push_back(item);
+            BoundedSendResult::Pending
+        } else {
+            BoundedSendResult::Full(item)
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.high_buffer.len() + self.normal_buffer.len()
+    }
+
+    #[cfg(test)]
+    pub fn normal_len(&self) -> usize {
+        self.normal_buffer.len()
+    }
+
+    #[cfg(test)]
+    pub fn high_len(&self) -> usize {
+        self.high_buffer.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -55,15 +182,25 @@ impl<T> PriorityBuffer<T> {
     }
 
     pub fn try_send(&mut self, cx: &mut Context) -> SendResult {
+        self.try_send_with_drop(cx, |_| {})
+    }
+
+    pub fn try_send_with_drop(
+        &mut self,
+        cx: &mut Context,
+        mut on_drop: impl FnMut(T),
+    ) -> SendResult {
         while let Some(event) = self.high_buffer.pop_front() {
-            match self.sender.poll_ready(cx) {
+            match self.sender.poll_quick_ready(cx) {
                 Poll::Ready(Ok(())) => {
                     if let Err(e) = self.sender.try_quick_send(event) {
                         if e.is_full() {
                             self.high_buffer.push_front(e.into_inner());
+                            let _ignore = self.sender.poll_quick_ready(cx);
                             return SendResult::Pending;
                         } else {
-                            self.clear();
+                            on_drop(e.into_inner());
+                            self.clear_with(on_drop);
                             return SendResult::Disconnect;
                         }
                     }
@@ -73,7 +210,8 @@ impl<T> PriorityBuffer<T> {
                     return SendResult::Pending;
                 }
                 Poll::Ready(Err(_)) => {
-                    self.clear();
+                    on_drop(event);
+                    self.clear_with(on_drop);
                     return SendResult::Disconnect;
                 }
             }
@@ -84,9 +222,11 @@ impl<T> PriorityBuffer<T> {
                     if let Err(e) = self.sender.try_send(event) {
                         if e.is_full() {
                             self.normal_buffer.push_front(e.into_inner());
+                            let _ignore = self.sender.poll_ready(cx);
                             return SendResult::Pending;
                         } else {
-                            self.clear();
+                            on_drop(e.into_inner());
+                            self.clear_with(on_drop);
                             return SendResult::Disconnect;
                         }
                     }
@@ -96,7 +236,8 @@ impl<T> PriorityBuffer<T> {
                     return SendResult::Pending;
                 }
                 Poll::Ready(Err(_)) => {
-                    self.clear();
+                    on_drop(event);
+                    self.clear_with(on_drop);
                     return SendResult::Disconnect;
                 }
             }
@@ -108,6 +249,37 @@ impl<T> PriorityBuffer<T> {
     pub fn clear(&mut self) {
         self.high_buffer.clear();
         self.normal_buffer.clear();
+    }
+
+    pub fn clear_with(&mut self, mut on_drop: impl FnMut(T)) {
+        while let Some(item) = self.high_buffer.pop_front() {
+            on_drop(item);
+        }
+        while let Some(item) = self.normal_buffer.pop_front() {
+            on_drop(item);
+        }
+    }
+
+    pub fn retain_with(&mut self, mut keep: impl FnMut(&T) -> bool, mut on_drop: impl FnMut(T)) {
+        let mut retained_high = VecDeque::with_capacity(self.high_buffer.len());
+        while let Some(item) = self.high_buffer.pop_front() {
+            if keep(&item) {
+                retained_high.push_back(item);
+            } else {
+                on_drop(item);
+            }
+        }
+        self.high_buffer = retained_high;
+
+        let mut retained_normal = VecDeque::with_capacity(self.normal_buffer.len());
+        while let Some(item) = self.normal_buffer.pop_front() {
+            if keep(&item) {
+                retained_normal.push_back(item);
+            } else {
+                on_drop(item);
+            }
+        }
+        self.normal_buffer = retained_normal;
     }
 }
 
@@ -126,6 +298,29 @@ impl<T> Buffer<T> {
 
     pub fn push(&mut self, item: T) {
         self.buffer.push_back(item)
+    }
+
+    pub fn push_and_try_send(&mut self, item: T) -> SendResult {
+        if self.buffer.is_empty() {
+            match self.sender.try_send(item) {
+                Ok(()) => return SendResult::Ok,
+                Err(e) => {
+                    if e.is_full() {
+                        self.buffer.push_back(e.into_inner());
+                        return SendResult::Pending;
+                    } else {
+                        self.clear();
+                        return SendResult::Disconnect;
+                    }
+                }
+            }
+        }
+        self.buffer.push_back(item);
+        SendResult::Pending
+    }
+
+    pub fn close_channel(&mut self) {
+        self.sender.close_channel();
     }
 
     pub fn len(&self) -> usize {
@@ -149,6 +344,7 @@ impl<T> Buffer<T> {
                     if let Err(e) = self.sender.try_send(event) {
                         if e.is_full() {
                             self.buffer.push_front(e.into_inner());
+                            let _ignore = self.sender.poll_ready(cx);
                             return SendResult::Pending;
                         } else {
                             self.clear();
@@ -244,24 +440,20 @@ mod test {
         block_on(poll_fn(send_2));
 
         assert!(buffer.high_buffer.is_empty());
-        assert_eq!(buffer.normal_buffer, VecDeque::from(vec![5, 6]));
+        // With independent high/normal capacity, draining high_buffer allows
+        // normal_buffer to enqueue into its own lane while receiver still
+        // yields high-priority items (3, 4) before normal-priority items (5, 6).
+        assert!(buffer.normal_buffer.is_empty());
 
         let res: Vec<_> = block_on(async {
             let v1 = rx.next().await.unwrap().1;
             let v2 = rx.next().await.unwrap().1;
-            vec![v1, v2]
+            let v3 = rx.next().await.unwrap().1;
+            let v4 = rx.next().await.unwrap().1;
+            vec![v1, v2, v3, v4]
         });
 
-        assert_eq!(res, vec![3, 4]);
-
-        let send_3 = |cx: &mut Context<'_>| -> Poll<()> {
-            buffer.try_send(cx);
-            Poll::Ready(())
-        };
-        block_on(poll_fn(send_3));
-
-        assert!(buffer.high_buffer.is_empty());
-        assert!(buffer.normal_buffer.is_empty());
+        assert_eq!(res, vec![3, 4, 5, 6]);
     }
 
     #[test]
