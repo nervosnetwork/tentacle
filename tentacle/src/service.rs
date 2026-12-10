@@ -1050,6 +1050,12 @@ where
         let pending_data_size = Arc::new(AtomicUsize::new(0));
         let (service_event_sender, service_event_receiver) =
             priority_mpsc::channel(self.config.session_config.channel_size);
+        // Allow up to `channel_size * 8` buffered items per session on the
+        // service side while strictly enforcing `send_buffer_size` bytes:
+        // keeps 0-byte floods tightly bounded in memory without falsely
+        // killing healthy peers during short bursts (e.g. 1024 tiny frames)
+        // when `Session` is briefly preempted on low-core runtimes.
+        let max_service_buffer_len = self.config.session_config.channel_size.saturating_mul(8);
         let session_control = SessionController::new(
             service_event_sender.clone(),
             Arc::new(SessionContext::new(
@@ -1060,7 +1066,7 @@ where
                 session_closed,
                 pending_data_size,
             )),
-            self.config.session_config.channel_size,
+            max_service_buffer_len,
             self.config.session_config.send_buffer_size,
         );
 
@@ -1859,6 +1865,12 @@ where
             }
 
             poll_fn(crate::runtime::poll_proceed).await;
+            #[cfg(feature = "tokio-runtime")]
+            if self.sessions.values().any(|s| !s.is_empty()) {
+                // Give Session tasks a scheduling turn to drain `service_event_receiver`
+                // before pulling more `ServiceTask`s on low-core runtimes.
+                tokio::task::yield_now().await;
+            }
             #[cfg(not(target_family = "wasm"))]
             self.try_update_listens();
             let has_pending = self.has_pending_outbound();
