@@ -96,7 +96,7 @@ async fn test_inner_service_and_protocol_handle_no_abba_deadlock() {
         paused_once: AtomicBool::new(false),
         in_received: Arc::clone(&in_received),
         resume: Arc::clone(&resume),
-        outbound_burst: 32,
+        outbound_burst: 6,
         received_count: Arc::clone(&received_count),
         notify_count: Arc::clone(&notify_count),
     };
@@ -126,7 +126,6 @@ async fn test_inner_service_and_protocol_handle_no_abba_deadlock() {
     let mut client = ServiceBuilder::default()
         .insert_protocol(make_meta(client_proto))
         .handshake_type(SecioKeyPair::secp256k1_generated().into())
-        .set_channel_size(4)
         .forever(true)
         .build(());
     let client_control = client.control().clone();
@@ -212,18 +211,12 @@ struct SessionOpenBlockingHandle {
 #[async_trait]
 impl ServiceHandle for SessionOpenBlockingHandle {
     async fn handle_event(&mut self, control: &mut ServiceContext, event: ServiceEvent) {
-        if let ServiceEvent::SessionOpen { session_context } = event {
+        if let ServiceEvent::SessionOpen { .. } = event {
             // Saturate `service_task_receiver` right inside `handle_event(SessionOpen)`.
             // Previously `InnerService` blocked on `rx.await` in `session_open_common`,
             // causing an immediate ABBA deadlock even with an empty `handle_sender`.
-            for i in 0..16 {
-                let _ignore = control
-                    .send_message_to(
-                        session_context.id,
-                        PROTO_ID,
-                        Bytes::from(format!("open-msg-{i}")),
-                    )
-                    .await;
+            for _ in 0..16 {
+                let _ignore = control.future_task(async {}).await;
             }
             self.session_open_done.store(true, Ordering::SeqCst);
         }

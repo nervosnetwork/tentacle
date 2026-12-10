@@ -1,5 +1,5 @@
 use futures::{SinkExt, channel::mpsc, future::poll_fn, prelude::*, stream::StreamExt};
-use log::{debug, error, trace};
+use log::{debug, error, trace, warn};
 use nohash_hasher::IntMap;
 use secio::KeyProvider;
 use std::{
@@ -18,7 +18,7 @@ use crate::{
     ProtocolId, SessionId,
     buffer::{Buffer, SendResult},
     channel::{mpsc as priority_mpsc, mpsc::Priority},
-    context::{ServiceContext, SessionContext, SessionController},
+    context::{MessageSendResult, ServiceContext, SessionContext, SessionController},
     error::{DialerErrorKind, ListenErrorKind, ProtocolHandleErrorKind, TransportErrorKind},
     multiaddr::{Multiaddr, Protocol},
     protocol_handle_stream::{
@@ -798,6 +798,39 @@ where
         handles
     }
 
+    fn send_message_to_session(
+        handle_sender: &mut Buffer<ServiceEventAndError>,
+        control: &mut SessionController,
+        proto_id: ProtocolId,
+        priority: Priority,
+        data: Bytes,
+        send_buffer_size: usize,
+    ) {
+        if matches!(
+            control.send_protocol_message(priority, proto_id, data),
+            MessageSendResult::Full
+        ) && !control.is_closing()
+        {
+            warn!(
+                "session {:?} unable to send message, \
+                 user allow buffer size: {}, \
+                 current buffer size: {}, queued events: {}, so kill it",
+                control.inner,
+                send_buffer_size,
+                control.inner.pending_data_size(),
+                control.sender.len()
+            );
+            let id = control.inner.id;
+            let _ignore = control.send_close(id);
+            let _ignore = handle_sender.push_and_try_send(
+                ServiceError::SessionBlocked {
+                    session_context: control.inner.clone(),
+                }
+                .into(),
+            );
+        }
+    }
+
     fn handle_message(
         &mut self,
         target: TargetSession,
@@ -809,26 +842,32 @@ where
             Some(function) => function(data),
             None => data,
         };
+        let send_buffer_size = self.config.session_config.send_buffer_size;
 
         match target {
             // Send data to the specified protocol for the specified session.
             TargetSession::Single(id) => {
                 if let Some(control) = self.sessions.get_mut(&id) {
-                    control.inner.incr_pending_data_size(data.len());
-                    let _ignore =
-                        control.send(priority, SessionEvent::ProtocolMessage { proto_id, data });
+                    Self::send_message_to_session(
+                        &mut self.handle_sender,
+                        control,
+                        proto_id,
+                        priority,
+                        data,
+                        send_buffer_size,
+                    );
                 }
             }
             TargetSession::Multi(iter) => {
                 for id in iter {
                     if let Some(control) = self.sessions.get_mut(&id) {
-                        control.inner.incr_pending_data_size(data.len());
-                        let _ignore = control.send(
+                        Self::send_message_to_session(
+                            &mut self.handle_sender,
+                            control,
+                            proto_id,
                             priority,
-                            SessionEvent::ProtocolMessage {
-                                proto_id,
-                                data: data.clone(),
-                            },
+                            data.clone(),
+                            send_buffer_size,
                         );
                     }
                 }
@@ -842,13 +881,13 @@ where
                         proto_id,
                         data.len()
                     );
-                    control.inner.incr_pending_data_size(data.len());
-                    let _ignore = control.send(
+                    Self::send_message_to_session(
+                        &mut self.handle_sender,
+                        control,
+                        proto_id,
                         priority,
-                        SessionEvent::ProtocolMessage {
-                            proto_id,
-                            data: data.clone(),
-                        },
+                        data.clone(),
+                        send_buffer_size,
                     );
                 }
             }
@@ -861,13 +900,13 @@ where
                     data.len()
                 );
                 for control in self.sessions.values_mut() {
-                    control.inner.incr_pending_data_size(data.len());
-                    let _ignore = control.send(
+                    Self::send_message_to_session(
+                        &mut self.handle_sender,
+                        control,
+                        proto_id,
                         priority,
-                        SessionEvent::ProtocolMessage {
-                            proto_id,
-                            data: data.clone(),
-                        },
+                        data.clone(),
+                        send_buffer_size,
                     );
                 }
             }
@@ -1021,6 +1060,8 @@ where
                 session_closed,
                 pending_data_size,
             )),
+            self.config.session_config.channel_size,
+            self.config.session_config.send_buffer_size,
         );
 
         let session_context = session_control.inner.clone();
@@ -1218,7 +1259,7 @@ where
         if source == Source::External {
             if let Some(control) = self.sessions.get_mut(&id) {
                 debug!("try close service session [{}] ", id);
-                let _ignore = control.send(Priority::High, SessionEvent::SessionClose { id });
+                let _ignore = control.send_close(id);
             }
             return;
         }
@@ -1228,7 +1269,8 @@ where
         // clean session proto handles sender
         self.session_proto_handles.retain(|key, _| id != key.0);
 
-        if let Some(session_control) = self.sessions.remove(&id) {
+        if let Some(mut session_control) = self.sessions.remove(&id) {
+            session_control.clear_buffered_messages();
             // Service handle processing flow
             let _ignore = self.handle_sender.push_and_try_send(
                 ServiceEvent::SessionClose {
@@ -1244,7 +1286,7 @@ where
     fn protocol_open(&mut self, id: SessionId, proto_id: ProtocolId) {
         if let Some(control) = self.sessions.get_mut(&id) {
             debug!("try open session [{}] proto [{}]", id, proto_id);
-            let _ignore = control.send(Priority::High, SessionEvent::ProtocolOpen { proto_id });
+            let _ignore = control.send_control(SessionEvent::ProtocolOpen { proto_id });
         }
     }
 
@@ -1253,7 +1295,7 @@ where
     fn protocol_close(&mut self, session_id: SessionId, proto_id: ProtocolId) {
         if let Some(control) = self.sessions.get_mut(&session_id) {
             debug!("try close session [{}] proto [{}]", session_id, proto_id);
-            let _ignore = control.send(Priority::High, SessionEvent::ProtocolClose { proto_id });
+            let _ignore = control.send_control(SessionEvent::ProtocolClose { proto_id });
         }
     }
 
@@ -1534,7 +1576,9 @@ where
                 self.handle_service_task(ServiceTask::Shutdown(false), Priority::High);
             }
             SessionEvent::ChangeState { id, .. } => {
-                if let Some(session) = self.sessions.get(&id) {
+                if let Some(session) = self.sessions.get(&id)
+                    && !session.is_closing()
+                {
                     let _ignore = self.handle_sender.push_and_try_send(
                         ServiceError::SessionBlocked {
                             session_context: session.inner.clone(),
@@ -1827,6 +1871,7 @@ where
                 let service_task_receiver = &mut self.service_task_receiver;
 
                 tokio::select! {
+                    biased;
                     _ = poll_fn(|cx| {
                         Self::poll_flush_outbound(
                             handle_sender,
@@ -1857,5 +1902,94 @@ where
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod broadcast_limit_tests {
+    use super::*;
+    use futures::executor::block_on;
+
+    fn make_controller(
+        id: usize,
+        channel_size: usize,
+        send_buffer_size: usize,
+    ) -> (SessionController, priority_mpsc::Receiver<SessionEvent>) {
+        let (tx, rx) = priority_mpsc::channel(channel_size);
+        let ctx = Arc::new(SessionContext::new(
+            SessionId::new(id),
+            "/ip4/127.0.0.1/tcp/1234".parse().unwrap(),
+            SessionType::Inbound,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        (
+            SessionController::new(tx, ctx, channel_size, send_buffer_size),
+            rx,
+        )
+    }
+
+    #[test]
+    fn test_broadcast_refuses_full_recipient_closes_it_and_delivers_to_healthy_peer() {
+        let send_buffer_size = 100;
+        let channel_size = 4;
+        let (handle_tx, mut handle_rx) = mpsc::channel(16);
+        let mut handle_sender = Buffer::new(handle_tx);
+
+        let (mut full_peer, mut full_rx) = make_controller(1, channel_size, send_buffer_size);
+        let (mut healthy_peer, mut healthy_rx) = make_controller(2, channel_size, send_buffer_size);
+
+        // Pre-fill `full_peer` to 80 bytes out of 100 while its receiver is paused.
+        InnerService::<secio::NoopKeyProvider>::send_message_to_session(
+            &mut handle_sender,
+            &mut full_peer,
+            ProtocolId::new(1),
+            Priority::Normal,
+            Bytes::from(vec![1u8; 80]),
+            send_buffer_size,
+        );
+        assert_eq!(full_peer.inner.pending_data_size(), 80);
+
+        // Broadcast a 40-byte payload to both peers.
+        let payload = Bytes::from(vec![2u8; 40]);
+        for ctrl in [&mut full_peer, &mut healthy_peer] {
+            InnerService::<secio::NoopKeyProvider>::send_message_to_session(
+                &mut handle_sender,
+                ctrl,
+                ProtocolId::new(1),
+                Priority::Normal,
+                payload.clone(),
+                send_buffer_size,
+            );
+        }
+
+        // Full recipient refused the 40-byte frame (no extra pending bytes),
+        // marked itself closing, queued high-priority SessionClose, and emitted SessionBlocked.
+        assert_eq!(full_peer.inner.pending_data_size(), 80);
+        assert!(full_peer.is_closing());
+        let (prio, first_full_event) = block_on(full_rx.next()).unwrap();
+        assert!(prio.is_high());
+        assert!(matches!(
+            first_full_event,
+            SessionEvent::SessionClose { id } if id == SessionId::new(1)
+        ));
+        let err = block_on(handle_rx.next()).unwrap();
+        assert!(matches!(
+            err,
+            ServiceEventAndError::Error(ServiceError::SessionBlocked { session_context })
+                if session_context.id == SessionId::new(1)
+        ));
+
+        // Healthy recipient still received the broadcast message unaffected.
+        assert!(!healthy_peer.is_closing());
+        assert_eq!(healthy_peer.inner.pending_data_size(), 40);
+        let (prio, healthy_event) = block_on(healthy_rx.next()).unwrap();
+        assert!(!prio.is_high());
+        assert!(matches!(
+            healthy_event,
+            SessionEvent::ProtocolMessage { proto_id, data }
+                if proto_id == ProtocolId::new(1) && data == payload
+        ));
     }
 }
