@@ -196,7 +196,7 @@ where
         let shutdown = Arc::new(AtomicBool::new(false));
         #[cfg(all(not(target_family = "wasm"), feature = "upnp"))]
         let igd_client = if config.upnp {
-            crate::upnp::IgdClient::new()
+            Some(crate::upnp::IgdClient::new())
         } else {
             None
         };
@@ -399,6 +399,11 @@ where
             });
             inner.wait_handle.push((Some(sender), handle));
             inner.init_proto_handles();
+        }
+
+        #[cfg(all(not(target_family = "wasm"), feature = "upnp"))]
+        if let Some(client) = inner.igd_client.as_mut() {
+            client.spawn();
         }
 
         crate::runtime::spawn(async move { inner.run().await });
@@ -1307,10 +1312,6 @@ where
     #[cfg(not(target_family = "wasm"))]
     #[inline]
     async fn try_update_listens(&mut self) {
-        #[cfg(feature = "upnp")]
-        if let Some(client) = self.igd_client.as_mut() {
-            client.process_only_leases_support()
-        }
         if self.listens.len() == self.service_context.listens().len() {
             return;
         }
