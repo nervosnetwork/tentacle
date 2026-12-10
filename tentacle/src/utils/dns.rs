@@ -4,12 +4,14 @@ use std::{
     io,
     net::SocketAddr,
     pin::Pin,
+    sync::{Arc, OnceLock},
     task::{Context, Poll},
     time::Duration,
     vec::IntoIter,
 };
 
 use log::warn;
+use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 use crate::{
     multiaddr::{Multiaddr, Protocol},
@@ -17,6 +19,24 @@ use crate::{
     transports::parse_tls_domain_name,
     utils::{TransportType, extract_peer_id, find_type, socketaddr_to_multiaddr},
 };
+
+/// Maximum number of concurrent DNS lookups permitted process-wide.
+///
+/// - On the `hickory-dns` backend, each in-flight lookup can open multiple
+///   ephemeral UDP sockets across nameservers/retries; bounding concurrent
+///   lookups keeps peak FD usage well below typical `RLIMIT_NOFILE` limits.
+/// - On the `system-dns` fallback, bounding concurrent `spawn_blocking`
+///   `getaddrinfo` calls prevents stalling lookups from exhausting Tokio's
+///   blocking thread pool.
+pub(crate) const MAX_CONCURRENT_DNS_LOOKUPS: usize = 32;
+
+type AcquirePermitFuture =
+    Pin<Box<dyn Future<Output = Result<OwnedSemaphorePermit, AcquireError>> + Send + 'static>>;
+
+fn global_dns_semaphore() -> Arc<Semaphore> {
+    static SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    Arc::clone(SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_LOOKUPS))))
+}
 
 #[cfg(all(feature = "hickory-dns", not(feature = "system-dns")))]
 mod backend {
@@ -30,33 +50,52 @@ mod backend {
     };
 
     use hickory_resolver::{TokioResolver, proto::rr::RData};
+    use tokio::sync::OwnedSemaphorePermit;
 
     use super::{DnsFamily, ResolveResult};
 
     pub(super) type LookupFuture = Pin<Box<dyn Future<Output = ResolveResult> + Send + 'static>>;
+    #[cfg(test)]
+    pub(super) type AsyncLookupFn =
+        Box<dyn FnOnce(String, u16, DnsFamily) -> LookupFuture + Send + 'static>;
 
     pub(super) fn global_resolver() -> io::Result<TokioResolver> {
-        static RESOLVER: OnceLock<Mutex<Option<TokioResolver>>> = OnceLock::new();
+        type CachedResolver = (Option<tokio::runtime::Id>, TokioResolver);
+        static RESOLVER: OnceLock<Mutex<Option<CachedResolver>>> = OnceLock::new();
+        let current_rt_id = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
         let cell = RESOLVER.get_or_init(|| Mutex::new(None));
         let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(resolver) = guard.as_ref() {
+        if let Some((cached_rt_id, resolver)) = guard.as_ref()
+            && *cached_rt_id == current_rt_id
+        {
             return Ok(resolver.clone());
         }
         let resolver = TokioResolver::builder_tokio()
             .map_err(|e| io::Error::other(format!("failed to load system DNS config: {e}")))?
             .build()
             .map_err(|e| io::Error::other(format!("failed to build hickory DNS resolver: {e}")))?;
-        *guard = Some(resolver.clone());
+        *guard = Some((current_rt_id, resolver.clone()));
         Ok(resolver)
     }
 
     pub(super) fn start_lookup(
+        permit: OwnedSemaphorePermit,
         custom_resolver: Option<TokioResolver>,
         domain: String,
         port: u16,
         family: DnsFamily,
+        #[cfg(test)] lookup_fn: Option<AsyncLookupFn>,
     ) -> LookupFuture {
         Box::pin(async move {
+            // Keep the permit bound to this lookup future so completion,
+            // timeout, or caller drop cancels UDP I/O and releases the slot.
+            let _permit = permit;
+
+            #[cfg(test)]
+            if let Some(f) = lookup_fn {
+                return f(domain, port, family).await;
+            }
+
             if let Ok(ip) = domain.parse::<IpAddr>() {
                 return match (family, ip) {
                     (DnsFamily::Ipv4, IpAddr::V4(_)) | (DnsFamily::Ipv6, IpAddr::V6(_)) => {
@@ -113,33 +152,13 @@ mod backend {
 
 #[cfg(not(all(feature = "hickory-dns", not(feature = "system-dns"))))]
 mod backend {
-    use std::{
-        future::Future,
-        net::ToSocketAddrs,
-        pin::Pin,
-        sync::{Arc, OnceLock},
-    };
+    use std::net::ToSocketAddrs;
 
-    use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
+    use tokio::sync::OwnedSemaphorePermit;
 
     use super::ResolveResult;
 
-    /// Maximum number of concurrent OS blocking threads permitted for synchronous
-    /// DNS resolution (`ToSocketAddrs::to_socket_addrs`).
-    ///
-    /// Tokio's default blocking pool cap is 512 threads; bounding DNS lookups well
-    /// below that cap prevents stalling `getaddrinfo` calls from exhausting the
-    /// shared blocking pool and starving unrelated blocking work.
-    pub(crate) const MAX_CONCURRENT_DNS_LOOKUPS: usize = 32;
-
     pub(super) type LookupFn = Box<dyn FnOnce(String, u16) -> ResolveResult + Send + 'static>;
-    pub(super) type AcquirePermitFuture =
-        Pin<Box<dyn Future<Output = Result<OwnedSemaphorePermit, AcquireError>> + Send + 'static>>;
-
-    pub(super) fn global_dns_semaphore() -> Arc<Semaphore> {
-        static SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
-        Arc::clone(SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_LOOKUPS))))
-    }
 
     pub(super) fn spawn_lookup(
         permit: OwnedSemaphorePermit,
@@ -175,6 +194,7 @@ fn dns_timeout_error() -> io::Error {
 #[cfg(all(feature = "hickory-dns", not(feature = "system-dns")))]
 enum ResolveState {
     Init,
+    AcquiringPermit(AcquirePermitFuture),
     Resolving(backend::LookupFuture),
     Done,
 }
@@ -182,7 +202,7 @@ enum ResolveState {
 #[cfg(not(all(feature = "hickory-dns", not(feature = "system-dns"))))]
 enum ResolveState {
     Init,
-    AcquiringPermit(backend::AcquirePermitFuture),
+    AcquiringPermit(AcquirePermitFuture),
     Resolving(crate::runtime::JoinHandle<ResolveResult>),
     Done,
 }
@@ -201,10 +221,11 @@ pub struct DnsResolver {
     family: DnsFamily,
     timeout: Option<Duration>,
     delay: Option<Pin<Box<crate::runtime::Delay>>>,
+    semaphore: Arc<Semaphore>,
     #[cfg(all(feature = "hickory-dns", not(feature = "system-dns")))]
     custom_resolver: Option<hickory_resolver::TokioResolver>,
-    #[cfg(not(all(feature = "hickory-dns", not(feature = "system-dns"))))]
-    semaphore: std::sync::Arc<tokio::sync::Semaphore>,
+    #[cfg(all(test, feature = "hickory-dns", not(feature = "system-dns")))]
+    async_lookup_fn: Option<backend::AsyncLookupFn>,
     #[cfg(not(all(feature = "hickory-dns", not(feature = "system-dns"))))]
     lookup_fn: Option<backend::LookupFn>,
     state: ResolveState,
@@ -253,10 +274,11 @@ impl DnsResolver {
                 family,
                 timeout: None,
                 delay: None,
+                semaphore: global_dns_semaphore(),
                 #[cfg(all(feature = "hickory-dns", not(feature = "system-dns")))]
                 custom_resolver: None,
-                #[cfg(not(all(feature = "hickory-dns", not(feature = "system-dns"))))]
-                semaphore: backend::global_dns_semaphore(),
+                #[cfg(all(test, feature = "hickory-dns", not(feature = "system-dns")))]
+                async_lookup_fn: None,
                 #[cfg(not(all(feature = "hickory-dns", not(feature = "system-dns"))))]
                 lookup_fn: None,
                 state: ResolveState::Init,
@@ -275,6 +297,29 @@ impl DnsResolver {
     #[cfg(all(test, feature = "hickory-dns", not(feature = "system-dns")))]
     fn with_hickory_resolver(mut self, resolver: hickory_resolver::TokioResolver) -> Self {
         self.custom_resolver = Some(resolver);
+        self
+    }
+
+    #[cfg(all(test, feature = "hickory-dns", not(feature = "system-dns")))]
+    fn with_semaphore(mut self, semaphore: Arc<Semaphore>) -> Self {
+        self.semaphore = semaphore;
+        self
+    }
+
+    #[cfg(all(test, feature = "hickory-dns", not(feature = "system-dns")))]
+    fn with_semaphore_and_async_lookup<F, Fut>(
+        mut self,
+        semaphore: Arc<Semaphore>,
+        lookup: F,
+    ) -> Self
+    where
+        F: FnOnce(String, u16, DnsFamily) -> Fut + Send + 'static,
+        Fut: Future<Output = ResolveResult> + Send + 'static,
+    {
+        self.semaphore = semaphore;
+        self.async_lookup_fn = Some(Box::new(move |domain, port, family| {
+            Box::pin(lookup(domain, port, family))
+        }));
         self
     }
 
@@ -366,19 +411,78 @@ impl Future for DnsResolver {
                         )));
                     }
 
-                    let fut = backend::start_lookup(
-                        self.custom_resolver.take(),
-                        self.domain.clone(),
-                        self.port,
-                        self.family,
-                    );
-                    self.state = ResolveState::Resolving(fut);
+                    match self.semaphore.clone().try_acquire_owned() {
+                        Ok(permit) => {
+                            let fut = backend::start_lookup(
+                                permit,
+                                self.custom_resolver.take(),
+                                self.domain.clone(),
+                                self.port,
+                                self.family,
+                                #[cfg(test)]
+                                self.async_lookup_fn.take(),
+                            );
+                            self.state = ResolveState::Resolving(fut);
+                        }
+                        Err(TryAcquireError::NoPermits) => {
+                            let sem = Arc::clone(&self.semaphore);
+                            self.state = ResolveState::AcquiringPermit(Box::pin(async move {
+                                sem.acquire_owned().await
+                            }));
+                        }
+                        Err(TryAcquireError::Closed) => {
+                            self.state = ResolveState::Done;
+                            return Poll::Ready(Err((
+                                self.source_address.clone(),
+                                io::Error::other("dns resolver semaphore closed"),
+                            )));
+                        }
+                    }
                 }
+                ResolveState::AcquiringPermit(fut) => match fut.as_mut().poll(cx) {
+                    Poll::Pending => {
+                        if self.poll_timeout_expired(cx) {
+                            self.state = ResolveState::Done;
+                            return Poll::Ready(Err((
+                                self.source_address.clone(),
+                                dns_timeout_error(),
+                            )));
+                        }
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(Ok(permit)) => {
+                        if self.poll_timeout_expired(cx) {
+                            drop(permit);
+                            self.state = ResolveState::Done;
+                            return Poll::Ready(Err((
+                                self.source_address.clone(),
+                                dns_timeout_error(),
+                            )));
+                        }
+                        let fut = backend::start_lookup(
+                            permit,
+                            self.custom_resolver.take(),
+                            self.domain.clone(),
+                            self.port,
+                            self.family,
+                            #[cfg(test)]
+                            self.async_lookup_fn.take(),
+                        );
+                        self.state = ResolveState::Resolving(fut);
+                    }
+                    Poll::Ready(Err(_)) => {
+                        self.state = ResolveState::Done;
+                        return Poll::Ready(Err((
+                            self.source_address.clone(),
+                            io::Error::other("dns resolver semaphore closed"),
+                        )));
+                    }
+                },
                 ResolveState::Resolving(fut) => match fut.as_mut().poll(cx) {
                     Poll::Pending => {
                         if self.poll_timeout_expired(cx) {
-                            // Dropping `fut` cancels the async DNS query and closes
-                            // its UDP socket immediately without leaking any thread.
+                            // Dropping `fut` cancels the async DNS query, closes
+                            // its UDP socket, and releases the semaphore permit.
                             self.state = ResolveState::Done;
                             return Poll::Ready(Err((
                                 self.source_address.clone(),
@@ -406,8 +510,6 @@ impl Future for DnsResolver {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         use futures::FutureExt;
-        use std::sync::Arc;
-        use tokio::sync::TryAcquireError;
 
         #[cfg(feature = "tokio-runtime")]
         loop {
@@ -701,6 +803,142 @@ mod test {
                 );
 
                 srv_task.abort();
+            });
+        }
+
+        #[test]
+        fn hickory_one_slot_wait_timeout_cancellation_and_release() {
+            use std::{
+                net::IpAddr,
+                sync::{
+                    Arc,
+                    atomic::{AtomicUsize, Ordering},
+                },
+            };
+            use tokio::sync::{Notify, Semaphore};
+
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                let sem = Arc::new(Semaphore::new(1));
+                let first_started = Arc::new(Notify::new());
+                let first_started_c = Arc::clone(&first_started);
+                let second_started = Arc::new(AtomicUsize::new(0));
+                let second_started_c = Arc::clone(&second_started);
+                let third_started = Arc::new(AtomicUsize::new(0));
+                let third_started_c = Arc::clone(&third_started);
+
+                // Lookup 1 acquires the single slot and stalls until cancelled.
+                let first_addr: Multiaddr = "/dns4/first.invalid/tcp/8115".parse().unwrap();
+                let first = DnsResolver::new(first_addr)
+                    .unwrap()
+                    .with_timeout(Duration::from_secs(5))
+                    .with_semaphore_and_async_lookup(Arc::clone(&sem), move |_, _, _| async move {
+                        first_started_c.notify_one();
+                        std::future::pending().await
+                    });
+                let mut first = Box::pin(first);
+
+                // Drive Lookup 1 once so it acquires the permit and enters pending I/O.
+                let poll_first = futures::future::poll_fn(|cx| {
+                    assert!(first.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                });
+                poll_first.await;
+                first_started.notified().await;
+                assert_eq!(sem.available_permits(), 0);
+
+                // Lookup 2 waits for the slot; wait time must count against its dial
+                // deadline so it times out without ever starting its async lookup.
+                let second_addr: Multiaddr = "/dns4/second.invalid/tcp/8115".parse().unwrap();
+                let t0 = Instant::now();
+                let err = DnsResolver::new(second_addr.clone())
+                    .unwrap()
+                    .with_timeout(Duration::from_millis(80))
+                    .with_semaphore_and_async_lookup(
+                        Arc::clone(&sem),
+                        move |_, port, _| async move {
+                            second_started_c.fetch_add(1, Ordering::SeqCst);
+                            Ok(vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)]
+                                .into_iter())
+                        },
+                    )
+                    .await
+                    .expect_err("waiting lookup must time out when slot stays occupied");
+                assert_eq!(err.0, second_addr);
+                assert_eq!(err.1.kind(), io::ErrorKind::TimedOut);
+                assert!(t0.elapsed() >= Duration::from_millis(70));
+                assert!(t0.elapsed() < Duration::from_millis(500));
+                assert_eq!(second_started.load(Ordering::SeqCst), 0);
+                assert_eq!(sem.available_permits(), 0);
+
+                // Lookup 3 waits for the slot; dropping Lookup 1 must cancel it and
+                // immediately release the permit so Lookup 3 runs and succeeds.
+                let third_addr: Multiaddr = "/dns4/third.invalid/tcp/8115".parse().unwrap();
+                let third_task = crate::runtime::spawn(
+                    DnsResolver::new(third_addr)
+                        .unwrap()
+                        .with_timeout(Duration::from_secs(2))
+                        .with_semaphore_and_async_lookup(
+                            Arc::clone(&sem),
+                            move |_, port, _| async move {
+                                third_started_c.fetch_add(1, Ordering::SeqCst);
+                                Ok(vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)]
+                                    .into_iter())
+                            },
+                        ),
+                );
+                crate::runtime::delay_for(Duration::from_millis(30)).await;
+                assert_eq!(third_started.load(Ordering::SeqCst), 0);
+
+                // Cancel Lookup 1 by dropping it.
+                drop(first);
+
+                let resolved = third_task
+                    .await
+                    .expect("join")
+                    .expect("lookup 3 must succeed after lookup 1 is cancelled");
+                assert_eq!(
+                    resolved,
+                    "/ip4/127.0.0.1/tcp/8115".parse::<Multiaddr>().unwrap()
+                );
+                assert_eq!(third_started.load(Ordering::SeqCst), 1);
+                assert_eq!(sem.available_permits(), 1);
+            });
+        }
+
+        #[test]
+        fn hickory_concurrency_cap_releases_permits_on_timeout() {
+            use std::sync::Arc;
+            use tokio::sync::Semaphore;
+
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                const CAP: usize = 2;
+                let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+                let resolver = build_test_resolver(server.local_addr().unwrap());
+                let sem = Arc::new(Semaphore::new(CAP));
+
+                let mut tasks = Vec::new();
+                for i in 0..8 {
+                    let addr: Multiaddr = format!("/dns4/cap-{i}.test/tcp/8115").parse().unwrap();
+                    let fut = DnsResolver::new(addr)
+                        .unwrap()
+                        .with_timeout(Duration::from_millis(100))
+                        .with_semaphore(Arc::clone(&sem))
+                        .with_hickory_resolver(resolver.clone());
+                    tasks.push(crate::runtime::spawn(fut));
+                }
+
+                for task in tasks {
+                    let err = task
+                        .await
+                        .expect("join")
+                        .expect_err("stalling query must time out");
+                    assert_eq!(err.1.kind(), io::ErrorKind::TimedOut);
+                }
+
+                // All async permits must be released immediately after timeout cancellation.
+                assert_eq!(sem.available_permits(), CAP);
             });
         }
     }
