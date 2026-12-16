@@ -7,7 +7,7 @@ pub const INITIAL_STREAM_WINDOW: u32 = 256 * 1024;
 /// Default value for accept_backlog
 pub const DEFAULT_ACCEPT_BACKLOG: usize = 256;
 /// Default max stream count
-pub const DEFAULT_MAX_STREAM_COUNT: usize = 65535;
+pub const DEFAULT_MAX_STREAM_COUNT: usize = 256;
 /// Default keepalive interval duration
 pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 /// Default write timeout duration
@@ -52,5 +52,16 @@ impl Default for Config {
             max_stream_count: DEFAULT_MAX_STREAM_COUNT,
             max_stream_window_size: INITIAL_STREAM_WINDOW,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Config, DEFAULT_MAX_STREAM_COUNT};
+
+    #[test]
+    fn default_max_stream_count_is_bounded() {
+        assert_eq!(DEFAULT_MAX_STREAM_COUNT, 256);
+        assert_eq!(Config::default().max_stream_count, 256);
     }
 }

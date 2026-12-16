@@ -5,7 +5,10 @@ use std::{
     collections::HashMap,
     io::{self, ErrorKind},
     pin::Pin,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -160,6 +163,53 @@ pub(crate) enum SessionEvent {
     },
 }
 
+/// Minimum cap on concurrent inbound protocol-selection tasks per session.
+pub(crate) const MIN_IN_FLIGHT_INBOUND_SELECTS: usize = 16;
+
+/// Compute the maximum number of concurrent inbound protocol-selection tasks
+/// allowed for a single session.
+#[inline]
+pub(crate) fn max_in_flight_inbound_selects(protocol_count: usize) -> usize {
+    protocol_count
+        .saturating_mul(2)
+        .max(MIN_IN_FLIGHT_INBOUND_SELECTS)
+}
+
+/// RAII guard that releases an in-flight inbound protocol-selection slot on drop.
+pub(crate) struct InFlightSelectGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl InFlightSelectGuard {
+    pub(crate) fn try_acquire(counter: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        let mut current = counter.load(Ordering::Acquire);
+        loop {
+            if current >= limit {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        counter: Arc::clone(counter),
+                    });
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for InFlightSelectGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Wrapper for real data streams, such as TCP stream
 pub(crate) struct Session {
     control: Control,
@@ -198,6 +248,7 @@ pub(crate) struct Session {
     session_proto_senders: IntMap<ProtocolId, Buffer<SessionProtocolEvent>>,
 
     future_task_sender: mpsc::Sender<BoxedFutureTask>,
+    in_flight_inbound_selects: Arc<AtomicUsize>,
     wait_handle: Vec<(
         Option<futures::channel::oneshot::Sender<()>>,
         crate::runtime::JoinHandle<()>,
@@ -259,6 +310,7 @@ impl Session {
             session_proto_senders: meta.session_proto_senders,
             state: SessionState::Normal,
             future_task_sender,
+            in_flight_inbound_selects: Arc::new(AtomicUsize::new(0)),
             wait_handle: meta.session_proto_handles,
         }
     }
@@ -278,6 +330,7 @@ impl Session {
             >,
         > + Send
         + 'static,
+        in_flight_guard: Option<InFlightSelectGuard>,
     ) {
         let mut event_sender = self.proto_event_sender.clone();
         let timeout = self.timeout;
@@ -285,6 +338,7 @@ impl Session {
         // NOTE: A Interval/Delay will block tokio runtime from gracefully shutdown.
         //       So we spawn it in FutureTaskManager
         let task = Box::pin(async move {
+            let _in_flight_guard = in_flight_guard;
             let event = match crate::runtime::timeout(timeout, procedure).await {
                 Ok(res) => match res {
                     Ok((handle, name, version)) => match version {
@@ -343,7 +397,7 @@ impl Session {
             };
             client_select(handle, proto_info).await
         };
-        self.select_procedure(task);
+        self.select_procedure(task, None);
     }
 
     /// Push the generated event to the Service
@@ -397,6 +451,18 @@ impl Session {
 
     /// Handling client-initiated open protocol sub stream requests
     fn handle_substream(&mut self, substream: StreamHandle) {
+        let max_in_flight = max_in_flight_inbound_selects(self.protocol_configs_by_name.len());
+        let Some(guard) =
+            InFlightSelectGuard::try_acquire(&self.in_flight_inbound_selects, max_in_flight)
+        else {
+            debug!(
+                "session [{}] dropping inbound substream: in-flight protocol selects reached limit {}",
+                self.context.id, max_in_flight
+            );
+            drop(substream);
+            return;
+        };
+
         let proto_metas = self
             .protocol_configs_by_name
             .values()
@@ -409,7 +475,7 @@ impl Session {
             .collect();
 
         let task = server_select(SubstreamInner::Yamux(substream), proto_metas);
-        self.select_procedure(task);
+        self.select_procedure(task, Some(guard));
     }
 
     fn open_protocol(
@@ -827,11 +893,36 @@ impl Stream for Session {
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
-    use super::split_spawn_framed;
+    use super::{
+        InFlightSelectGuard, InnerSocket, MIN_IN_FLIGHT_INBOUND_SELECTS, Session, SessionEvent,
+        SessionMeta, max_in_flight_inbound_selects, split_spawn_framed,
+    };
+    use crate::{
+        ProtocolId, SessionId,
+        builder::MetaBuilder,
+        channel::mpsc as priority_mpsc,
+        context::SessionContext,
+        multiaddr::Multiaddr,
+        protocol_select::{ProtocolInfo, client_select},
+        service::{
+            ServiceAsyncControl, ServiceControl, SessionType, config::SessionConfig,
+            future_task::FutureTaskManager,
+        },
+    };
     use bytes::{Bytes, BytesMut};
-    use futures::StreamExt;
-    use tokio::io::duplex;
+    use futures::{StreamExt, channel::mpsc as fmpsc};
+    use std::{
+        collections::HashMap,
+        str::FromStr,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
     use tokio_util::codec::{Encoder, FramedParts, LengthDelimitedCodec};
+    use yamux::{Config as YamuxConfig, Session as YamuxSession};
 
     #[tokio::test]
     async fn split_spawn_framed_reads_buffered_first_frame() {
@@ -853,6 +944,241 @@ mod tests {
             .expect("buffered frame should decode");
 
         assert_eq!(first.freeze(), Bytes::from_static(b"init"));
+    }
+
+    #[test]
+    fn in_flight_select_guard_enforces_limit_and_releases_on_drop() {
+        assert_eq!(
+            max_in_flight_inbound_selects(0),
+            MIN_IN_FLIGHT_INBOUND_SELECTS
+        );
+        assert_eq!(
+            max_in_flight_inbound_selects(3),
+            MIN_IN_FLIGHT_INBOUND_SELECTS
+        );
+        assert_eq!(max_in_flight_inbound_selects(12), 24);
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let g1 = InFlightSelectGuard::try_acquire(&counter, 2).expect("slot 1");
+        let g2 = InFlightSelectGuard::try_acquire(&counter, 2).expect("slot 2");
+        assert!(InFlightSelectGuard::try_acquire(&counter, 2).is_none());
+        assert_eq!(counter.load(Ordering::Acquire), 2);
+
+        drop(g1);
+        assert_eq!(counter.load(Ordering::Acquire), 1);
+        let g3 = InFlightSelectGuard::try_acquire(&counter, 2).expect("re-acquired slot");
+        assert!(InFlightSelectGuard::try_acquire(&counter, 2).is_none());
+
+        drop(g2);
+        drop(g3);
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn inner_socket_applies_backpressure_when_channel_full() {
+        let (server_io, client_io) = duplex(64 * 1024);
+        let yamux_cfg = YamuxConfig {
+            enable_keepalive: false,
+            ..Default::default()
+        };
+        let server_yamux = YamuxSession::new_server(server_io, yamux_cfg);
+        let client_yamux = YamuxSession::new_client(client_io, yamux_cfg);
+        let mut client_ctrl = client_yamux.control();
+        let client_driver = tokio::spawn(client_yamux.for_each(|_| futures::future::ready(())));
+
+        // Channel buffer of 1; InnerSocket owns the single sender (capacity 1 + 1 guaranteed slot).
+        let (sender, mut receiver) = priority_mpsc::channel(1);
+        let mut inner = InnerSocket::new(server_yamux, sender, SessionId::new(1));
+
+        // Open 5 streams from the client and send SYN frames by writing 0 bytes / flushing.
+        let mut client_streams = Vec::new();
+        for _ in 0..5 {
+            let mut s = client_ctrl.open_stream().await.expect("open client stream");
+            s.flush().await.expect("flush syn");
+            client_streams.push(s);
+        }
+
+        // Poll InnerSocket until it fills the channel and parks on a pending_stream.
+        let mut delivered_before_park = 0usize;
+        while tokio::time::timeout(Duration::from_millis(50), inner.next())
+            .await
+            .is_ok()
+        {
+            delivered_before_park += 1;
+            assert!(
+                delivered_before_park <= 4,
+                "InnerSocket must park under channel backpressure instead of draining all streams"
+            );
+        }
+        assert!(
+            inner.pending_stream.is_some(),
+            "InnerSocket should hold one pending stream when channel is full"
+        );
+
+        // Drive InnerSocket in the background while draining the receiver; all 5 streams must arrive.
+        let inner_driver = tokio::spawn(inner.for_each(|_| futures::future::ready(())));
+        let mut received = 0usize;
+        while received < 5 {
+            let (_prio, ev) = tokio::time::timeout(Duration::from_secs(2), receiver.next())
+                .await
+                .expect("timed out waiting for StreamStart")
+                .expect("receiver closed unexpectedly");
+            assert!(matches!(ev, SessionEvent::StreamStart { .. }));
+            received += 1;
+        }
+        assert_eq!(received, 5);
+
+        drop(client_streams);
+        client_ctrl.close().await;
+        drop(receiver);
+        let _ignore = inner_driver.await;
+        let _ignore = client_driver.await;
+    }
+
+    #[tokio::test]
+    async fn session_caps_concurrent_inbound_server_selects_and_recovers() {
+        let (server_io, client_io) = duplex(128 * 1024);
+        let yamux_cfg = YamuxConfig {
+            enable_keepalive: false,
+            max_stream_count: 64,
+            ..Default::default()
+        };
+
+        let proto_id = ProtocolId::new(1);
+        let proto_meta = MetaBuilder::new()
+            .id(proto_id)
+            .name(|_| "/test/proto".to_owned())
+            .support_versions(vec!["1.0.0".to_owned()])
+            .build();
+        let mut protocol_configs_by_name = HashMap::new();
+        let mut protocol_configs_by_id = nohash_hasher::IntMap::default();
+        protocol_configs_by_name.insert("/test/proto".to_owned(), Arc::clone(&proto_meta.inner));
+        protocol_configs_by_id.insert(proto_id, Arc::clone(&proto_meta.inner));
+
+        let max_in_flight = max_in_flight_inbound_selects(protocol_configs_by_name.len());
+        assert_eq!(max_in_flight, MIN_IN_FLIGHT_INBOUND_SELECTS);
+
+        let context = Arc::new(SessionContext::new(
+            SessionId::new(1),
+            Multiaddr::from_str("/ip4/127.0.0.1/tcp/1234").unwrap(),
+            SessionType::Inbound,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        let (service_sender, _service_receiver) = fmpsc::channel(128);
+        let (to_session_sender, to_session_receiver) = priority_mpsc::channel(128);
+        let (ctrl_sender, _ctrl_receiver) = priority_mpsc::channel(8);
+        let service_control: ServiceAsyncControl =
+            ServiceControl::new(ctrl_sender, Arc::new(AtomicBool::new(false))).into();
+        let (future_task_sender, future_task_receiver) = fmpsc::channel(128);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let task_manager = FutureTaskManager::new(future_task_receiver, Arc::clone(&shutdown));
+        let task_manager_handle =
+            tokio::spawn(task_manager.for_each(|_| futures::future::ready(())));
+
+        let session_config = SessionConfig {
+            yamux_config: yamux_cfg,
+            ..Default::default()
+        };
+        let meta = SessionMeta::new(
+            Duration::from_secs(5),
+            context,
+            to_session_sender,
+            service_control,
+        )
+        .config(session_config)
+        .protocol_by_name(protocol_configs_by_name)
+        .protocol_by_id(protocol_configs_by_id);
+
+        let session = Session::new(
+            server_io,
+            service_sender,
+            to_session_receiver,
+            meta,
+            future_task_sender,
+        );
+        let in_flight_counter = Arc::clone(&session.in_flight_inbound_selects);
+        let session_handle = tokio::spawn(session.for_each(|_| futures::future::ready(())));
+
+        let client_yamux = YamuxSession::new_client(client_io, yamux_cfg);
+        let mut client_ctrl = client_yamux.control();
+        let client_driver = tokio::spawn(client_yamux.for_each(|_| futures::future::ready(())));
+
+        // Open `max_in_flight` stalled streams (SYN sent, no protocol-select payload).
+        let mut stalled_streams = Vec::with_capacity(max_in_flight);
+        for _ in 0..max_in_flight {
+            let mut s = client_ctrl
+                .open_stream()
+                .await
+                .expect("open stalled stream");
+            s.flush().await.expect("flush syn");
+            stalled_streams.push(s);
+        }
+
+        // Wait until all `max_in_flight` server_select slots are occupied.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while in_flight_counter.load(Ordering::Acquire) < max_in_flight {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("all in-flight select slots should be occupied");
+        assert_eq!(in_flight_counter.load(Ordering::Acquire), max_in_flight);
+
+        // Open 6 additional streams beyond the cap; they must be immediately reset
+        // and must never push `in_flight_inbound_selects` above `max_in_flight`.
+        for _ in 0..6 {
+            let mut extra = client_ctrl.open_stream().await.expect("open extra stream");
+            extra.flush().await.expect("flush extra syn");
+            let mut buf = [0u8; 8];
+            let read_res = tokio::time::timeout(Duration::from_secs(2), extra.read(&mut buf))
+                .await
+                .expect("excess stream should be rejected promptly");
+            assert!(
+                matches!(read_res, Ok(0) | Err(_)),
+                "excess stream must be reset/closed, got {:?}",
+                read_res
+            );
+            assert!(
+                in_flight_counter.load(Ordering::Acquire) <= max_in_flight,
+                "in-flight count must stay bounded by max_in_flight"
+            );
+        }
+
+        // Drop stalled client streams so their server_select tasks exit and release slots.
+        drop(stalled_streams);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while in_flight_counter.load(Ordering::Acquire) > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("in-flight select slots must return to 0 after stalled streams close");
+
+        // Verify normal protocol negotiation works cleanly once slots are freed.
+        let valid_stream = client_ctrl.open_stream().await.expect("open valid stream");
+        let (_, selected_name, selected_ver) = tokio::time::timeout(
+            Duration::from_secs(2),
+            client_select(
+                valid_stream,
+                ProtocolInfo::new("/test/proto", vec!["1.0.0".to_owned()]),
+            ),
+        )
+        .await
+        .expect("valid protocol select timed out")
+        .expect("valid protocol select failed");
+        assert_eq!(selected_name, "/test/proto");
+        assert_eq!(selected_ver.as_deref(), Some("1.0.0"));
+
+        client_ctrl.close().await;
+        shutdown.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(2), session_handle)
+            .await
+            .expect("session should exit cleanly")
+            .expect("session join");
+        let _ignore = tokio::time::timeout(Duration::from_secs(2), client_driver).await;
+        task_manager_handle.abort();
     }
 }
 
@@ -984,19 +1310,50 @@ impl SessionState {
 struct InnerSocket<T> {
     socket: YamuxSession<T>,
     sender: priority_mpsc::Sender<SessionEvent>,
+    pending_stream: Option<StreamHandle>,
     id: SessionId,
 }
 
 impl<T> InnerSocket<T>
 where
-    T: AsyncRead + AsyncWrite + Unpin + Send,
+    T: AsyncRead + AsyncWrite + Unpin,
 {
     fn new(
         socket: YamuxSession<T>,
         sender: priority_mpsc::Sender<SessionEvent>,
         id: SessionId,
     ) -> Self {
-        InnerSocket { socket, sender, id }
+        InnerSocket {
+            socket,
+            sender,
+            pending_stream: None,
+            id,
+        }
+    }
+
+    fn flush_pending_stream(&mut self, cx: &mut Context) -> Poll<Result<(), ()>> {
+        if self.pending_stream.is_some() {
+            match self.sender.poll_ready(cx) {
+                Poll::Ready(Ok(())) => {
+                    if let Some(stream) = self.pending_stream.take()
+                        && self
+                            .sender
+                            .start_quick_send(SessionEvent::StreamStart { stream })
+                            .is_err()
+                    {
+                        return Poll::Ready(Err(()));
+                    }
+                    Poll::Ready(Ok(()))
+                }
+                Poll::Ready(Err(_)) => {
+                    self.pending_stream = None;
+                    Poll::Ready(Err(()))
+                }
+                Poll::Pending => Poll::Pending,
+            }
+        } else {
+            Poll::Ready(Ok(()))
+        }
     }
 }
 
@@ -1007,17 +1364,24 @@ where
     type Item = ();
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Option<Self::Item>> {
+        futures::ready!(crate::runtime::poll_proceed(cx));
+
+        if self.pending_stream.is_some() {
+            return match self.flush_pending_stream(cx) {
+                Poll::Ready(Ok(())) => Poll::Ready(Some(())),
+                Poll::Ready(Err(())) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            };
+        }
+
         match Pin::new(&mut self.socket).as_mut().poll_next(cx) {
             Poll::Ready(Some(Ok(stream))) => {
-                let mut sender = self.sender.clone();
-
-                crate::runtime::spawn(async move {
-                    let _ignore = sender
-                        .quick_send(SessionEvent::StreamStart { stream })
-                        .await;
-                });
-
-                Poll::Ready(Some(()))
+                self.pending_stream = Some(stream);
+                match self.flush_pending_stream(cx) {
+                    Poll::Ready(Ok(())) => Poll::Ready(Some(())),
+                    Poll::Ready(Err(())) => Poll::Ready(None),
+                    Poll::Pending => Poll::Pending,
+                }
             }
             Poll::Ready(None) => {
                 let mut sender = self.sender.clone();

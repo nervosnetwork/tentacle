@@ -23,7 +23,10 @@ use std::{
     collections::HashMap,
     io,
     pin::Pin,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -48,7 +51,10 @@ use crate::{
         config::{Meta, SessionConfig},
         future_task::BoxedFutureTask,
     },
-    session::{SessionEvent, SessionMeta, SessionState, split_spawn_framed},
+    session::{
+        InFlightSelectGuard, SessionEvent, SessionMeta, SessionState,
+        max_in_flight_inbound_selects, split_spawn_framed,
+    },
     substream::{
         EncodeTagCodec, ProtocolEvent, SubstreamBuilder, SubstreamInner, SubstreamWritePartBuilder,
     },
@@ -131,6 +137,7 @@ pub(crate) struct QuicSession {
     session_proto_senders: IntMap<ProtocolId, Buffer<SessionProtocolEvent>>,
 
     future_task_sender: mpsc::Sender<BoxedFutureTask>,
+    in_flight_inbound_selects: Arc<AtomicUsize>,
     wait_handle: Vec<(
         Option<futures::channel::oneshot::Sender<()>>,
         crate::runtime::JoinHandle<()>,
@@ -195,6 +202,7 @@ impl QuicSession {
             session_proto_senders: meta.session_proto_senders,
             state: SessionState::Normal,
             future_task_sender,
+            in_flight_inbound_selects: Arc::new(AtomicUsize::new(0)),
             wait_handle: meta.session_proto_handles,
             accepting: None,
         }
@@ -217,11 +225,13 @@ impl QuicSession {
             >,
         > + Send
         + 'static,
+        in_flight_guard: Option<InFlightSelectGuard>,
     ) {
         let mut event_sender = self.proto_event_sender.clone();
         let timeout = self.timeout;
 
         let task = Box::pin(async move {
+            let _in_flight_guard = in_flight_guard;
             let event = match crate::runtime::timeout(timeout, procedure).await {
                 Ok(res) => match res {
                     Ok((handle, name, version)) => match version {
@@ -281,7 +291,7 @@ impl QuicSession {
             let handle = SubstreamInner::Quic(QuicBiStream::new(send, recv));
             client_select(handle, proto_info).await
         };
-        self.select_procedure(task);
+        self.select_procedure(task, None);
     }
 
     /// Push a session-level event up to `InnerService`.
@@ -334,7 +344,20 @@ impl QuicSession {
     }
 
     /// Run server-side protocol negotiation on a freshly accepted substream.
-    fn handle_substream(&mut self, send: SendStream, recv: RecvStream) {
+    fn handle_substream(&mut self, mut send: SendStream, mut recv: RecvStream) {
+        let max_in_flight = max_in_flight_inbound_selects(self.protocol_configs_by_name.len());
+        let Some(guard) =
+            InFlightSelectGuard::try_acquire(&self.in_flight_inbound_selects, max_in_flight)
+        else {
+            debug!(
+                "quic session [{}] dropping inbound substream: in-flight protocol selects reached limit {}",
+                self.context.id, max_in_flight
+            );
+            let _ignore = send.reset(0u32.into());
+            let _ignore = recv.stop(0u32.into());
+            return;
+        };
+
         let proto_metas = self
             .protocol_configs_by_name
             .values()
@@ -350,7 +373,7 @@ impl QuicSession {
             SubstreamInner::Quic(QuicBiStream::new(send, recv)),
             proto_metas,
         );
-        self.select_procedure(task);
+        self.select_procedure(task, Some(guard));
     }
 
     /// Wire a successfully-negotiated substream into the protocol layer.
@@ -618,34 +641,33 @@ impl QuicSession {
 
     /// Drive `accept_bi()` and dispatch any newly-accepted substream to
     /// server-side protocol negotiation. Returns `Pending` while waiting for
-    /// the next inbound stream and `Ready(None)` once the connection has
-    /// closed (which folds into `state` and is handled by the outer loop).
+    /// the next inbound stream, `Ready(Some(()))` after dispatching one
+    /// stream (yielding back to the outer loop for fairness), and `Ready(None)`
+    /// once the connection has closed.
     fn poll_inbound_streams(&mut self, cx: &mut Context) -> Poll<Option<()>> {
         if !self.state.is_normal() {
             return Poll::Pending;
         }
-        loop {
-            if self.accepting.is_none() {
-                let conn = self.conn.clone();
-                self.accepting = Some(Box::pin(async move { conn.accept_bi().await }));
+        if self.accepting.is_none() {
+            let conn = self.conn.clone();
+            self.accepting = Some(Box::pin(async move { conn.accept_bi().await }));
+        }
+        let fut = self
+            .accepting
+            .as_mut()
+            .expect("accepting future just initialised");
+        match fut.as_mut().poll(cx) {
+            Poll::Ready(Ok((send, recv))) => {
+                self.accepting = None;
+                self.handle_substream(send, recv);
+                Poll::Ready(Some(()))
             }
-            let fut = self
-                .accepting
-                .as_mut()
-                .expect("accepting future just initialised");
-            match fut.as_mut().poll(cx) {
-                Poll::Ready(Ok((send, recv))) => {
-                    self.accepting = None;
-                    self.handle_substream(send, recv);
-                    // Loop to start the next accept_bi future immediately.
-                }
-                Poll::Ready(Err(err)) => {
-                    self.accepting = None;
-                    self.map_connection_error(cx, err);
-                    return Poll::Ready(None);
-                }
-                Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(err)) => {
+                self.accepting = None;
+                self.map_connection_error(cx, err);
+                Poll::Ready(None)
             }
+            Poll::Pending => Poll::Pending,
         }
     }
 
@@ -934,5 +956,162 @@ mod tests {
             .expect("session must complete after remote close");
 
         server_task.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn quic_session_caps_concurrent_inbound_server_selects_and_recovers() {
+        use crate::{
+            ProtocolId,
+            builder::MetaBuilder,
+            protocol_select::{ProtocolInfo, client_select},
+            quic::stream::QuicBiStream,
+            service::future_task::FutureTaskManager,
+            session::MIN_IN_FLIGHT_INBOUND_SELECTS,
+        };
+
+        let server_key = SecioKeyPair::secp256k1_generated();
+        let server_pid = server_key.peer_id();
+        let server_endpoint = QuicEndpoint::new(server_key, QuicConfig::default()).unwrap();
+        let listener = server_endpoint
+            .listen(Multiaddr::from_str("/ip4/127.0.0.1/udp/0/quic-v1").unwrap())
+            .expect("listen");
+        let server_addr = listener.listen_addr().clone();
+
+        let accept_task = tokio::spawn(async move {
+            listener
+                .accept()
+                .await
+                .expect("accept ok")
+                .expect("not closed")
+        });
+
+        let client_key = SecioKeyPair::secp256k1_generated();
+        let client_endpoint = QuicEndpoint::new(client_key, QuicConfig::default()).unwrap();
+        let dial_addr: Multiaddr = format!("{}/p2p/{}", server_addr, server_pid.to_base58())
+            .parse()
+            .unwrap();
+        let client_hs = client_endpoint.dial(dial_addr).await.expect("dial");
+        let (client_conn, _) = client_hs.into_inner();
+        let (remote_addr, server_hs) = accept_task.await.expect("accept task");
+        let (server_conn, client_pubkey) = server_hs.into_inner();
+
+        let proto_id = ProtocolId::new(1);
+        let proto_meta = MetaBuilder::new()
+            .id(proto_id)
+            .name(|_| "/test/quic-proto".to_owned())
+            .support_versions(vec!["1.0.0".to_owned()])
+            .build();
+        let mut protocol_configs_by_name = HashMap::new();
+        let mut protocol_configs_by_id = nohash_hasher::IntMap::default();
+        protocol_configs_by_name
+            .insert("/test/quic-proto".to_owned(), Arc::clone(&proto_meta.inner));
+        protocol_configs_by_id.insert(proto_id, Arc::clone(&proto_meta.inner));
+
+        let max_in_flight = max_in_flight_inbound_selects(protocol_configs_by_name.len());
+        assert_eq!(max_in_flight, MIN_IN_FLIGHT_INBOUND_SELECTS);
+
+        let context = make_context(
+            0.into(),
+            remote_addr,
+            SessionType::Inbound,
+            client_pubkey.clone(),
+        );
+        let meta = dummy_meta(context)
+            .protocol_by_name(protocol_configs_by_name)
+            .protocol_by_id(protocol_configs_by_id);
+        let (svc_sender, _svc_receiver) = fmpsc::channel(128);
+        let (to_session_sender, to_session_receiver) = priority_mpsc::channel(128);
+        let (future_task_sender, future_task_receiver) = fmpsc::channel(128);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let task_manager = FutureTaskManager::new(future_task_receiver, Arc::clone(&shutdown));
+        let task_manager_handle =
+            tokio::spawn(task_manager.for_each(|_| futures::future::ready(())));
+
+        let quic_session = QuicSession::new(
+            server_conn,
+            client_pubkey,
+            svc_sender,
+            to_session_receiver,
+            meta,
+            future_task_sender,
+        );
+        let in_flight_counter = Arc::clone(&quic_session.in_flight_inbound_selects);
+        let session_handle = tokio::spawn(quic_session.for_each(|_| futures::future::ready(())));
+
+        // Open `max_in_flight` QUIC bidi streams and send 1 byte (partial length prefix) so
+        // quinn delivers each stream to `accept_bi()` while `server_select` stays in-flight.
+        let mut stalled_streams = Vec::with_capacity(max_in_flight);
+        for _ in 0..max_in_flight {
+            let (mut send, recv) = client_conn.open_bi().await.expect("open stalled bi");
+            send.write_all(&[0u8]).await.expect("initiate stream");
+            stalled_streams.push((send, recv));
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while in_flight_counter.load(Ordering::Acquire) < max_in_flight {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("all QUIC in-flight select slots should be occupied");
+        assert_eq!(in_flight_counter.load(Ordering::Acquire), max_in_flight);
+
+        // Excess inbound streams must be rejected immediately without exceeding `max_in_flight`.
+        for _ in 0..4 {
+            let (mut send, mut recv) = client_conn.open_bi().await.expect("open extra bi");
+            send.write_all(&[0u8]).await.expect("initiate extra stream");
+            let mut buf = [0u8; 8];
+            let read_res = tokio::time::timeout(Duration::from_secs(2), recv.read(&mut buf))
+                .await
+                .expect("excess QUIC stream should be reset promptly");
+            assert!(
+                matches!(read_res, Ok(None) | Err(_)),
+                "excess QUIC stream must be reset/closed, got {:?}",
+                read_res
+            );
+            assert!(
+                in_flight_counter.load(Ordering::Acquire) <= max_in_flight,
+                "QUIC in-flight count must stay bounded"
+            );
+        }
+
+        // Reset stalled streams so their server_select tasks terminate and release slots.
+        for (mut send, mut recv) in stalled_streams {
+            let _ignore = send.reset(0u32.into());
+            let _ignore = recv.stop(0u32.into());
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while in_flight_counter.load(Ordering::Acquire) > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("QUIC in-flight select slots must return to 0");
+
+        // Verify a normal protocol negotiation succeeds once slots recover.
+        let (send, recv) = client_conn.open_bi().await.expect("open valid bi");
+        let mut bi = QuicBiStream::new(send, recv);
+        let (_, selected_name, selected_ver) = tokio::time::timeout(
+            Duration::from_secs(2),
+            client_select(
+                &mut bi,
+                ProtocolInfo::new("/test/quic-proto", vec!["1.0.0".to_owned()]),
+            ),
+        )
+        .await
+        .expect("valid QUIC protocol select timed out")
+        .expect("valid QUIC protocol select failed");
+        assert_eq!(selected_name, "/test/quic-proto");
+        assert_eq!(selected_ver.as_deref(), Some("1.0.0"));
+
+        drop(bi);
+        drop(to_session_sender);
+        client_conn.close(0u32.into(), b"done");
+        shutdown.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(2), session_handle)
+            .await
+            .expect("quic session should exit cleanly")
+            .expect("quic session join");
+        task_manager_handle.abort();
     }
 }

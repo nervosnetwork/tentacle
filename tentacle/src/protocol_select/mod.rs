@@ -75,6 +75,17 @@ impl ProtocolInfo {
     }
 }
 
+/// Maximum allowed payload size of a single protocol-selection frame.
+const MAX_PROTOCOL_SELECT_FRAME_LEN: usize = 4 * 1024;
+/// Initial read/write buffer capacity for protocol-selection framing.
+const INITIAL_PROTOCOL_SELECT_BUF_CAP: usize = 512;
+
+fn protocol_select_framed<T>(handle: T) -> Framed<T, LengthDelimitedCodec> {
+    let mut codec = LengthDelimitedCodec::new();
+    codec.set_max_frame_length(MAX_PROTOCOL_SELECT_FRAME_LEN);
+    Framed::with_capacity(handle, codec, INITIAL_PROTOCOL_SELECT_BUF_CAP)
+}
+
 /// Performs a handshake on the given socket.
 ///
 /// Select the protocol version, return a handle that implements the `AsyncWrite` and `AsyncRead` trait,
@@ -83,7 +94,7 @@ pub(crate) async fn client_select<T: AsyncWrite + AsyncRead + Send + Unpin>(
     handle: T,
     proto_info: ProtocolInfo,
 ) -> Result<(Framed<T, LengthDelimitedCodec>, String, Option<String>), io::Error> {
-    let mut socket = Framed::new(handle, LengthDelimitedCodec::new());
+    let mut socket = protocol_select_framed(handle);
 
     let data = proto_info.encode();
     trace!("client_select send_proto(len={}): {:#x}", data.len(), data);
@@ -122,7 +133,7 @@ pub(crate) async fn server_select<T: AsyncWrite + AsyncRead + Send + Unpin>(
     handle: T,
     mut proto_infos: HashMap<String, (ProtocolInfo, Option<SelectFn<String>>)>,
 ) -> Result<(Framed<T, LengthDelimitedCodec>, String, Option<String>), io::Error> {
-    let socket = Framed::new(handle, LengthDelimitedCodec::new());
+    let socket = protocol_select_framed(handle);
 
     let (raw_remote_info, mut socket) = socket.into_future().await;
     let remote_info = match raw_remote_info.transpose()? {
@@ -288,5 +299,74 @@ mod tests {
             vec!["2.0.0".to_string(), "2.1.1".to_string()],
             None,
         )
+    }
+
+    #[test]
+    fn test_protocol_select_framed_limits() {
+        let (io, _peer) = tokio::io::duplex(64);
+        let framed = super::protocol_select_framed(io);
+        assert_eq!(
+            framed.codec().max_frame_length(),
+            super::MAX_PROTOCOL_SELECT_FRAME_LEN
+        );
+        assert_eq!(
+            framed.read_buffer().capacity(),
+            super::INITIAL_PROTOCOL_SELECT_BUF_CAP
+        );
+        assert_eq!(
+            framed.write_buffer().capacity(),
+            super::INITIAL_PROTOCOL_SELECT_BUF_CAP
+        );
+    }
+
+    #[tokio::test]
+    async fn test_server_select_rejects_oversized_frame() {
+        use tokio::io::AsyncWriteExt;
+
+        let (server_io, mut client_io) = tokio::io::duplex(64);
+        let oversized_len = (super::MAX_PROTOCOL_SELECT_FRAME_LEN as u32) + 1;
+        client_io
+            .write_all(&oversized_len.to_be_bytes())
+            .await
+            .expect("write oversized length header");
+
+        let mut messages = HashMap::new();
+        messages.insert(
+            "test".to_owned(),
+            (ProtocolInfo::new("test", vec!["1.0.0".to_owned()]), None),
+        );
+
+        let err = server_select(server_io, messages)
+            .await
+            .expect_err("oversized protocol_select frame must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn test_client_select_rejects_oversized_frame() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client_io, mut server_io) = tokio::io::duplex(256);
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let _ = server_io
+                .read(&mut buf)
+                .await
+                .expect("read client proposal");
+            let oversized_len = (super::MAX_PROTOCOL_SELECT_FRAME_LEN as u32) + 1;
+            server_io
+                .write_all(&oversized_len.to_be_bytes())
+                .await
+                .expect("write oversized length header");
+        });
+
+        let err = client_select(
+            client_io,
+            ProtocolInfo::new("test", vec!["1.0.0".to_owned()]),
+        )
+        .await
+        .expect_err("oversized protocol_select response must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        server_task.await.expect("server task");
     }
 }
