@@ -286,6 +286,12 @@ fn verify_tentacle_cert<K: KeyProvider>(
     // against `secio_pubkey` — it is a redundant deterministic derivation with
     // no security value. The verifier always derives PeerId from `secio_pubkey`.
     let secio_pubkey = secio::PublicKey::from_raw_key(identity.secio_pubkey);
+    if !secio_pubkey.is_valid_secp256k1() {
+        return Err(RustlsError::General(
+            "tentacle quic identity contains non-canonical or invalid secp256k1 public key"
+                .to_string(),
+        ));
+    }
     let derived_peer_id = secio_pubkey.peer_id();
 
     // Step 8: pull SPKI DER from the parsed cert for the binding check.

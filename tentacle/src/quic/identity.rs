@@ -191,6 +191,12 @@ pub fn verify_binding<K: KeyProvider>(
     leaf_spki_der: &[u8],
     sig: &[u8],
 ) -> Result<(), QuicErrorKind> {
+    if !secio_pubkey.is_valid_secp256k1() {
+        return Err(QuicErrorKind::CertificateError(
+            "non-canonical or invalid secp256k1 public key".to_string(),
+        ));
+    }
+
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
     ctx.update(BINDING_DOMAIN);
     ctx.update(leaf_spki_der);
@@ -293,6 +299,25 @@ mod tests {
         assert!(
             matches!(result, Err(QuicErrorKind::SigningError(_))),
             "expected SigningError, got {:?}",
+            result
+        );
+    }
+
+    #[test]
+    fn test_verify_binding_rejects_non_canonical_pubkey() {
+        let key = SecioKeyPair::secp256k1_generated();
+        let cert = build_self_signed(&key).expect("build cert");
+        let spki_der = spki_der_of(&cert.cert_der);
+        let identity = extract_identity(&cert.cert_der).expect("extract identity");
+
+        let mut non_canonical_bytes = vec![0x04u8; 65];
+        non_canonical_bytes[1..33].copy_from_slice(&identity.secio_pubkey[1..33]);
+        let non_canonical = secio::PublicKey::from_raw_key(non_canonical_bytes);
+
+        let result = verify_binding(&key, &non_canonical, &spki_der, &identity.binding_sig);
+        assert!(
+            matches!(result, Err(QuicErrorKind::CertificateError(_))),
+            "expected CertificateError, got {:?}",
             result
         );
     }

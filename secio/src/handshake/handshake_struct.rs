@@ -156,10 +156,21 @@ impl PublicKey {
         let union = reader.to_enum();
 
         match union {
-            handshake_mol::PublicKeyUnionReader::Secp256k1(reader) => Some(PublicKey {
-                key: reader.raw_data().to_owned(),
-            }),
+            handshake_mol::PublicKeyUnionReader::Secp256k1(reader) => {
+                let raw = reader.raw_data();
+                if !crate::secp256k1_compat::is_canonical_compressed_pubkey(raw) {
+                    return None;
+                }
+                Some(PublicKey {
+                    key: raw.to_owned(),
+                })
+            }
         }
+    }
+
+    /// Returns `true` if this public key is a valid canonical 33-byte compressed secp256k1 point.
+    pub fn is_valid_secp256k1(&self) -> bool {
+        crate::secp256k1_compat::is_canonical_compressed_pubkey(&self.key)
     }
 
     /// Generate Peer id
@@ -190,6 +201,82 @@ mod tests {
         let byte = raw.clone();
 
         assert_eq!(raw, PublicKey::decode(&byte.encode()).unwrap())
+    }
+
+    #[test]
+    fn decode_and_verify_reject_non_canonical_secp256k1_pubkeys() {
+        use crate::{
+            KeyProvider,
+            error::SecioError,
+            handshake::{Config, handshake_context::HandshakeContext},
+        };
+        use bytes::BytesMut;
+
+        let keypair = SecioKeyPair::secp256k1_generated();
+        let compressed = keypair.public_key();
+        assert!(compressed.is_valid_secp256k1());
+
+        // Derive the exact same secp256k1 point in 65-byte uncompressed (0x04) and hybrid (0x06/0x07) forms.
+        let point = secp256k1::PublicKey::from_slice(compressed.inner_ref()).unwrap();
+        let uncompressed_bytes = point.serialize_uncompressed().to_vec();
+        assert_eq!(uncompressed_bytes.len(), 65);
+        assert_eq!(uncompressed_bytes[0], 0x04);
+
+        let mut hybrid_bytes = uncompressed_bytes.clone();
+        hybrid_bytes[0] = if hybrid_bytes[64] & 1 == 0 {
+            0x06
+        } else {
+            0x07
+        };
+
+        let digest = [0x42u8; 32];
+        let sig = keypair.sign_ecdsa(digest).unwrap();
+
+        // Canonical 33-byte compressed key verifies cleanly.
+        assert!(keypair.verify_ecdsa(compressed.inner_ref(), digest, &sig));
+
+        for non_canonical in [
+            uncompressed_bytes,
+            hybrid_bytes,
+            vec![0x02; 32],
+            vec![0x04; 33],
+            Vec::new(),
+        ] {
+            let pk = PublicKey::from_raw_key(non_canonical.clone());
+            assert!(
+                !pk.is_valid_secp256k1(),
+                "non-canonical key (len={}) must fail validation",
+                non_canonical.len()
+            );
+            assert!(
+                !keypair.verify_ecdsa(&non_canonical, digest, &sig),
+                "verify_ecdsa must reject non-canonical key (len={})",
+                non_canonical.len()
+            );
+
+            let encoded_pk = pk.encode();
+            assert!(
+                PublicKey::decode(&encoded_pk).is_none(),
+                "PublicKey::decode must reject non-canonical key (len={})",
+                non_canonical.len()
+            );
+
+            // Confirm HandshakeContext::with_remote rejects Propose carrying non-canonical key
+            // with HandshakeParsingFailure (even for the local keypair's own curve point).
+            let mut propose = Propose::new();
+            propose.rand = vec![7u8; 16];
+            propose.pubkey = encoded_pk;
+            let ctx = HandshakeContext::new(Config::new(keypair.clone())).with_local();
+            let err = ctx
+                .with_remote(BytesMut::from(propose.encode().as_ref()))
+                .err()
+                .expect("with_remote must reject non-canonical pubkey");
+            assert!(
+                matches!(err, SecioError::HandshakeParsingFailure),
+                "expected HandshakeParsingFailure, got {:?}",
+                err
+            );
+        }
     }
 
     #[test]
