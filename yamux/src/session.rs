@@ -25,7 +25,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::Framed;
 
 use crate::{
-    StreamId,
+    RESERVED_STREAM_ID, StreamId,
     config::Config,
     control::{Command, Control},
     error::Error,
@@ -384,9 +384,25 @@ where
         Ok(())
     }
 
+    fn is_valid_remote_stream_id(&self, stream_id: StreamId) -> bool {
+        if stream_id == RESERVED_STREAM_ID {
+            return false;
+        }
+        match self.ty {
+            // Per Yamux spec, clients initiate odd stream IDs and servers initiate even stream IDs.
+            SessionType::Client => stream_id % 2 == 0,
+            SessionType::Server => stream_id % 2 == 1,
+        }
+    }
+
     fn create_stream(&mut self, stream_id: Option<StreamId>) -> Result<StreamHandle, Error> {
         let (stream_id, state) = match stream_id {
-            Some(stream_id) => (stream_id, StreamState::SynReceived),
+            Some(stream_id) => {
+                if !self.is_valid_remote_stream_id(stream_id) {
+                    return Err(Error::InvalidMsgType);
+                }
+                (stream_id, StreamState::SynReceived)
+            }
             None => {
                 let next_id = self.next_stream_id;
                 self.next_stream_id = self
@@ -604,6 +620,21 @@ where
 
     // Send message to stream (Data/WindowUpdate)
     fn handle_stream_message(&mut self, cx: &mut Context, frame: Frame) -> Result<(), io::Error> {
+        let stream_id = frame.stream_id();
+        if stream_id == RESERVED_STREAM_ID
+            || (frame.flags().contains(Flag::Syn) && !self.is_valid_remote_stream_id(stream_id))
+        {
+            debug!(
+                "[{:?}] invalid remote stream id {} (flags={:?}), sending GoAway(ProtocolError)",
+                self.ty,
+                stream_id,
+                frame.flags()
+            );
+            if !self.local_go_away {
+                self.send_go_away_with_code(cx, GoAwayCode::ProtocolError)?;
+            }
+            return Ok(());
+        }
         self.read_pending_frames.push_back(frame);
         self.distribute_to_substream(cx)?;
         Ok(())
@@ -1640,5 +1671,204 @@ mod test {
 
             assert_eq!(vec![1; 2 * 1024 * 1024], buf)
         })
+    }
+
+    #[test]
+    fn test_reject_reserved_stream_id_zero() {
+        let rt = rt();
+
+        for frame in [
+            Frame::new_window_update(Flags::from(Flag::Syn), 0, 0),
+            Frame::new_data(Flags::from(Flag::Syn), 0, bytes::BytesMut::from(&b"hi"[..])),
+            Frame::new_window_update(Flags::default(), 0, 0),
+            Frame::new_data(Flags::default(), 0, bytes::BytesMut::from(&b"hi"[..])),
+        ] {
+            rt.block_on(async move {
+                let (remote, local) = MockSocket::new();
+                let config = Config {
+                    enable_keepalive: false,
+                    ..Default::default()
+                };
+
+                let mut session = Session::new_server(local, config);
+                let (accepted_tx, mut accepted_rx) = futures::channel::mpsc::unbounded();
+
+                tokio::spawn(async move {
+                    while let Some(Ok(stream)) = session.next().await {
+                        let _ignore = accepted_tx.unbounded_send(stream.id());
+                    }
+                });
+
+                let mut client = Framed::new(
+                    remote,
+                    FrameCodec::default().max_frame_size(config.max_stream_window_size),
+                );
+
+                client.send(frame).await.unwrap();
+
+                let go_away = client.next().await.unwrap().unwrap();
+                assert_eq!(go_away.ty(), Type::GoAway);
+                assert_eq!(
+                    GoAwayCode::from(go_away.length()),
+                    GoAwayCode::ProtocolError
+                );
+                assert!(accepted_rx.try_recv().is_err());
+            });
+        }
+    }
+
+    #[test]
+    fn test_reject_wrong_parity_syn_on_server() {
+        let rt = rt();
+
+        rt.block_on(async {
+            let (remote, local) = MockSocket::new();
+            let config = Config {
+                enable_keepalive: false,
+                ..Default::default()
+            };
+
+            let mut session = Session::new_server(local, config);
+            let (accepted_tx, mut accepted_rx) = futures::channel::mpsc::unbounded();
+
+            tokio::spawn(async move {
+                while let Some(Ok(stream)) = session.next().await {
+                    let _ignore = accepted_tx.unbounded_send(stream.id());
+                }
+            });
+
+            let mut client = Framed::new(
+                remote,
+                FrameCodec::default().max_frame_size(config.max_stream_window_size),
+            );
+
+            // Server expects odd remote stream IDs from client; even ID 2 must be rejected.
+            let frame = Frame::new_window_update(Flags::from(Flag::Syn), 2, 0);
+            client.send(frame).await.unwrap();
+
+            let go_away = client.next().await.unwrap().unwrap();
+            assert_eq!(go_away.ty(), Type::GoAway);
+            assert_eq!(
+                GoAwayCode::from(go_away.length()),
+                GoAwayCode::ProtocolError
+            );
+            assert!(accepted_rx.try_recv().is_err());
+        });
+    }
+
+    #[test]
+    fn test_reject_wrong_parity_syn_on_client_and_allow_local_stream_reply() {
+        let rt = rt();
+
+        rt.block_on(async {
+            let (remote, local) = MockSocket::new();
+            let config = Config {
+                enable_keepalive: false,
+                ..Default::default()
+            };
+
+            let mut session = Session::new_client(local, config);
+            let mut local_stream = session.open_stream().unwrap();
+            assert_eq!(local_stream.id(), 1);
+            let (accepted_tx, mut accepted_rx) = futures::channel::mpsc::unbounded();
+
+            tokio::spawn(async move {
+                while let Some(Ok(stream)) = session.next().await {
+                    let _ignore = accepted_tx.unbounded_send(stream.id());
+                }
+            });
+
+            let mut server = Framed::new(
+                remote,
+                FrameCodec::default().max_frame_size(config.max_stream_window_size),
+            );
+
+            // Consume client's initial SYN for stream 1.
+            let client_syn = server.next().await.unwrap().unwrap();
+            assert_eq!(client_syn.stream_id(), 1);
+            assert!(client_syn.flags().contains(Flag::Syn));
+
+            // Non-SYN ACK + Data on client-initiated odd stream 1 must still be accepted.
+            server
+                .send(Frame::new_data(
+                    Flags::from(Flag::Ack),
+                    1,
+                    bytes::BytesMut::from(&b"ok"[..]),
+                ))
+                .await
+                .unwrap();
+            let mut buf = [0u8; 2];
+            local_stream.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"ok");
+
+            // Remote server sending SYN with odd ID 3 (client parity) must trigger ProtocolError.
+            let bad_syn = Frame::new_data(
+                Flags::from(Flag::Syn),
+                3,
+                bytes::BytesMut::from(&b"bad"[..]),
+            );
+            server.send(bad_syn).await.unwrap();
+
+            let go_away = server.next().await.unwrap().unwrap();
+            assert_eq!(go_away.ty(), Type::GoAway);
+            assert_eq!(
+                GoAwayCode::from(go_away.length()),
+                GoAwayCode::ProtocolError
+            );
+            assert!(accepted_rx.try_recv().is_err());
+        });
+    }
+
+    #[test]
+    fn test_reject_wrong_parity_syn_even_at_max_stream_count() {
+        let rt = rt();
+
+        rt.block_on(async {
+            let (remote, local) = MockSocket::new();
+            let config = Config {
+                enable_keepalive: false,
+                max_stream_count: 1,
+                ..Default::default()
+            };
+
+            let mut session = Session::new_server(local, config);
+
+            tokio::spawn(async move {
+                while let Some(Ok(mut stream)) = session.next().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0; 100];
+                        let _ignore = stream.read(&mut buf).await;
+                    });
+                }
+            });
+
+            let mut client = Framed::new(
+                remote,
+                FrameCodec::default().max_frame_size(config.max_stream_window_size),
+            );
+
+            // Occupy the single allowed stream with valid odd ID 1.
+            client
+                .send(Frame::new_window_update(Flags::from(Flag::Syn), 1, 0))
+                .await
+                .unwrap();
+            assert_eq!(
+                Frame::new_window_update(Flags::from(Flag::Ack), 1, 0),
+                client.next().await.unwrap().unwrap()
+            );
+
+            // Even at max_stream_count, wrong-parity SYN must yield GoAway(ProtocolError), not RST.
+            client
+                .send(Frame::new_window_update(Flags::from(Flag::Syn), 2, 0))
+                .await
+                .unwrap();
+
+            let go_away = client.next().await.unwrap().unwrap();
+            assert_eq!(go_away.ty(), Type::GoAway);
+            assert_eq!(
+                GoAwayCode::from(go_away.length()),
+                GoAwayCode::ProtocolError
+            );
+        });
     }
 }
