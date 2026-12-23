@@ -71,8 +71,10 @@ pub(crate) enum SessionEvent {
         handle: Box<dyn AsyncRw + Send + Unpin + 'static>,
         /// Remote Public key
         public_key: Option<PublicKey>,
-        /// Remote address
+        /// Resolved remote address stored in `SessionContext.address`
         address: Multiaddr,
+        /// Original unresolved dial address used to key `dial_protocols` and dial errors
+        dial_address: Option<Multiaddr>,
         /// Session type
         ty: SessionType,
         /// listen addr
@@ -86,6 +88,8 @@ pub(crate) enum SessionEvent {
     HandshakeError {
         /// remote address
         address: Multiaddr,
+        /// Original unresolved dial address used to key `dial_protocols` and dial errors
+        dial_address: Option<Multiaddr>,
         /// Session type
         ty: SessionType,
         /// error

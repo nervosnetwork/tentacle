@@ -375,7 +375,13 @@ where
 
         match dial_future.await {
             Ok((addr, incoming)) => {
-                inner.handshake(incoming, SessionType::Outbound, addr, None);
+                inner.handshake(
+                    incoming,
+                    SessionType::Outbound,
+                    addr,
+                    None,
+                    Some(address.clone()),
+                );
                 inner.dial_protocols.insert(address, target);
                 inner.state.increase();
                 Ok(self)
@@ -514,6 +520,7 @@ where
                     HandshakeContext {
                         ty: SessionType::Outbound,
                         remote_address: addr,
+                        dial_address: Some(address),
                         listen_address: None,
                         handshake_type,
                         event_sender: sender,
@@ -893,12 +900,14 @@ where
         ty: SessionType,
         remote_address: Multiaddr,
         listen_address: Option<Multiaddr>,
+        dial_address: Option<Multiaddr>,
     ) where
         H: AsyncRead + AsyncWrite + Send + 'static + Unpin,
     {
         let handshake_task = HandshakeContext {
             ty,
             remote_address,
+            dial_address,
             listen_address,
             handshake_type: self.handshake_type.clone(),
             event_sender: self.session_event_sender.clone(),
@@ -952,12 +961,14 @@ where
         &mut self,
         remote_pubkey: Option<PublicKey>,
         mut address: Multiaddr,
+        dial_address: Option<Multiaddr>,
         ty: SessionType,
         listen_addr: Option<Multiaddr>,
     ) -> Option<SessionOpenContext> {
+        let dial_key = dial_address.as_ref().unwrap_or(&address);
         let target = self
             .dial_protocols
-            .remove(&address)
+            .remove(dial_key)
             .unwrap_or(TargetProtocol::All);
         if let Some(ref key) = remote_pubkey {
             // If the public key exists, the connection has been established
@@ -974,7 +985,7 @@ where
                             .handle_sender
                             .send(ServiceEventAndError::Error(ServiceError::DialerError {
                                 error: DialerErrorKind::RepeatedConnection(context.inner.id),
-                                address,
+                                address: dial_address.unwrap_or(address),
                             }))
                             .await;
                     } else {
@@ -997,7 +1008,7 @@ where
                                 .handle_sender
                                 .send(ServiceEventAndError::Error(ServiceError::DialerError {
                                     error: DialerErrorKind::PeerIdNotMatch,
-                                    address,
+                                    address: dial_address.unwrap_or(address),
                                 }))
                                 .await;
                             return None;
@@ -1103,13 +1114,14 @@ where
         mut handle: H,
         remote_pubkey: Option<PublicKey>,
         address: Multiaddr,
+        dial_address: Option<Multiaddr>,
         ty: SessionType,
         listen_addr: Option<Multiaddr>,
     ) where
         H: AsyncRead + AsyncWrite + Send + 'static + Unpin,
     {
         let ctx = match self
-            .session_open_common(remote_pubkey, address, ty, listen_addr)
+            .session_open_common(remote_pubkey, address, dial_address, ty, listen_addr)
             .await
         {
             Some(c) => c,
@@ -1156,7 +1168,7 @@ where
         listen_addr: Option<Multiaddr>,
     ) {
         let ctx = match self
-            .session_open_common(Some(remote_pubkey.clone()), address, ty, listen_addr)
+            .session_open_common(Some(remote_pubkey.clone()), address, None, ty, listen_addr)
             .await
         {
             Some(c) => c,
@@ -1385,6 +1397,7 @@ where
                 handle,
                 public_key,
                 address,
+                dial_address,
                 ty,
                 listen_address,
             } => {
@@ -1392,8 +1405,15 @@ where
                     self.state.decrease();
                 }
                 if !self.reached_max_connection_limit() {
-                    self.session_open(handle, public_key, address, ty, listen_address)
-                        .await;
+                    self.session_open(
+                        handle,
+                        public_key,
+                        address,
+                        dial_address,
+                        ty,
+                        listen_address,
+                    )
+                    .await;
                 }
             }
             #[cfg(feature = "quic")]
@@ -1417,15 +1437,21 @@ where
                         .close(0u32.into(), b"capacity");
                 }
             }
-            SessionEvent::HandshakeError { ty, error, address } => {
+            SessionEvent::HandshakeError {
+                ty,
+                error,
+                address,
+                dial_address,
+            } => {
                 if ty.is_outbound() {
                     self.state.decrease();
-                    self.dial_protocols.remove(&address);
+                    let dial_addr = dial_address.unwrap_or(address);
+                    self.dial_protocols.remove(&dial_addr);
                     let _ignore = self
                         .handle_sender
                         .send(
                             ServiceError::DialerError {
-                                address,
+                                address: dial_addr,
                                 error: DialerErrorKind::HandshakeError(error),
                             }
                             .into(),
@@ -1676,7 +1702,7 @@ where
                         (SessionType::Outbound, None)
                     }
                 };
-                self.handshake(raw_session, ty, remote_address, listen_addr);
+                self.handshake(raw_session, ty, remote_address, listen_addr, None);
             }
             ServiceTask::Disconnect { session_id } => {
                 self.session_close(session_id, Source::External).await

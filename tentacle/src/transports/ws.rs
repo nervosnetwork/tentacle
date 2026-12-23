@@ -38,7 +38,7 @@ async fn connect(
 
             match crate::runtime::timeout(timeout, client_async_with_config(url, tcp, None)).await {
                 Err(_) => Err(TransportErrorKind::Io(io::ErrorKind::TimedOut.into())),
-                Ok(res) => Ok((original.unwrap_or(addr), {
+                Ok(res) => Ok((addr, {
                     let (stream, _) = res.map_err(|err| {
                         if let Error::Io(e) = err {
                             TransportErrorKind::Io(e)
@@ -77,8 +77,6 @@ impl TransportDial for WsTransport {
     fn dial(self, address: Multiaddr) -> Result<Self::DialFuture> {
         match DnsResolver::new(address.clone()) {
             Some(dns) => {
-                // Why do this?
-                // Because here need to save the original address as an index to open the specified protocol.
                 let task = connect(
                     dns.map_err(|(multiaddr, io_error)| {
                         TransportErrorKind::DnsResolverError(multiaddr, io_error)

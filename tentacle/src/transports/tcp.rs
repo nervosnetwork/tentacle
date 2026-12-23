@@ -29,7 +29,7 @@ async fn connect(
     match multiaddr_to_socketaddr(&addr) {
         Some(socket_address) => {
             let stream = tcp_dial(socket_address, tcp_config, timeout).await?;
-            Ok((original.unwrap_or(addr), stream))
+            Ok((addr, stream))
         }
         None => Err(TransportErrorKind::NotSupported(original.unwrap_or(addr))),
     }
@@ -131,8 +131,6 @@ impl TransportDial for TcpTransport {
     fn dial(self, address: Multiaddr) -> Result<Self::DialFuture> {
         match DnsResolver::new(address.clone()) {
             Some(dns) => {
-                // Why do this?
-                // Because here need to save the original address as an index to open the specified protocol.
                 let task = connect(
                     dns.map_err(|(multiaddr, io_error)| {
                         TransportErrorKind::DnsResolverError(multiaddr, io_error)
