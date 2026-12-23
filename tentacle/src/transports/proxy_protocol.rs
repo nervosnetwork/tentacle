@@ -118,7 +118,7 @@ fn parse_proxy_v1_line(line: &str) -> ProxyProtocolResult {
                 }
             };
 
-            let src_addr = SocketAddr::new(src_ip, src_port);
+            let src_addr = SocketAddr::new(src_ip.to_canonical(), src_port);
             debug!("PROXY v1 parsed: src={}", src_addr);
             ProxyProtocolResult::Success(src_addr)
         }
@@ -275,7 +275,7 @@ fn parse_proxy_v2_address(family: u8, addr_data: &[u8]) -> ProxyProtocolResult {
             }
             let src_ip = Ipv6Addr::from(<[u8; 16]>::try_from(&addr_data[0..16]).unwrap());
             let src_port = u16::from_be_bytes([addr_data[32], addr_data[33]]);
-            let src_addr = SocketAddr::new(IpAddr::V6(src_ip), src_port);
+            let src_addr = SocketAddr::new(IpAddr::V6(src_ip).to_canonical(), src_port);
             debug!("PROXY v2 parsed: src={}", src_addr);
             ProxyProtocolResult::Success(src_addr)
         }
@@ -624,5 +624,37 @@ mod tests {
         // This test verifies the constant is defined correctly
         assert!(PROXY_V2_MAX_ADDR_LEN < 65535);
         assert_eq!(PROXY_V2_MAX_ADDR_LEN, 512);
+    }
+
+    #[test]
+    fn test_proxy_v1_canonicalizes_ipv4_mapped_ipv6() {
+        let line = "PROXY TCP6 ::ffff:203.0.113.5 ::ffff:127.0.0.1 45678 8115\r\n";
+        match parse_proxy_v1_line(line) {
+            ProxyProtocolResult::Success(addr) => {
+                assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)));
+                assert_eq!(addr.port(), 45678);
+            }
+            other => panic!("Expected Success, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_proxy_v2_canonicalizes_ipv4_mapped_ipv6() {
+        let src_v6: Ipv6Addr = "::ffff:198.51.100.9".parse().unwrap();
+        let dst_v6: Ipv6Addr = "::ffff:127.0.0.1".parse().unwrap();
+        let mut addr_data = Vec::new();
+        addr_data.extend_from_slice(&src_v6.octets());
+        addr_data.extend_from_slice(&dst_v6.octets());
+        addr_data.extend_from_slice(&55555u16.to_be_bytes());
+        addr_data.extend_from_slice(&8115u16.to_be_bytes());
+
+        let (header, addr) = build_proxy_v2_parts(0x01, 0x02, 0x01, &addr_data);
+        match parse_proxy_v2_bytes(&header, &addr) {
+            ProxyProtocolResult::Success(addr) => {
+                assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)));
+                assert_eq!(addr.port(), 55555);
+            }
+            other => panic!("Expected Success, got {:?}", other),
+        }
     }
 }

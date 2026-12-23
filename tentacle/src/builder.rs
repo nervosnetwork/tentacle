@@ -171,7 +171,7 @@ where
     /// ```
     #[cfg(not(target_family = "wasm"))]
     pub fn trusted_proxies(mut self, proxies: Vec<std::net::IpAddr>) -> Self {
-        self.config.trusted_proxies = proxies;
+        self.config.trusted_proxies = proxies.into_iter().map(|ip| ip.to_canonical()).collect();
         self
     }
 
