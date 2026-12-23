@@ -75,7 +75,8 @@ impl DnsResolver {
     ) -> Poll<Result<Multiaddr, (Multiaddr, io::Error)>> {
         match iter.next() {
             Some(address) => {
-                let mut address = socketaddr_to_multiaddr(address);
+                let canonical = SocketAddr::new(address.ip().to_canonical(), address.port());
+                let mut address = socketaddr_to_multiaddr(canonical);
                 match self.ty {
                     TransportType::Tcp | TransportType::Memory => (),
                     TransportType::Tls => {
@@ -158,5 +159,28 @@ mod test {
             Protocol::Ip6(_) => assert_eq!("/ip6/::1/tcp/80".parse::<Multiaddr>().unwrap(), addr),
             _ => panic!("Dns resolver fail"),
         }
+    }
+
+    #[test]
+    fn dns_new_addr_canonicalizes_mapped_ipv6_and_preserves_suffixes() {
+        use crate::secio::SecioKeyPair;
+        use std::net::SocketAddr;
+
+        let peer_id = SecioKeyPair::secp256k1_generated().peer_id();
+        let ws_source: Multiaddr =
+            format!("/dns4/example.com/tcp/443/ws/p2p/{}", peer_id.to_base58())
+                .parse()
+                .unwrap();
+        let mut resolver = DnsResolver::new(ws_source).unwrap();
+        let mapped: SocketAddr = "[::ffff:203.0.113.5]:443".parse().unwrap();
+        let std::task::Poll::Ready(Ok(resolved)) = resolver.new_addr(vec![mapped].into_iter())
+        else {
+            panic!("expected resolved multiaddr");
+        };
+        let expected: Multiaddr =
+            format!("/ip4/203.0.113.5/tcp/443/ws/p2p/{}", peer_id.to_base58())
+                .parse()
+                .unwrap();
+        assert_eq!(resolved, expected);
     }
 }
