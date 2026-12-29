@@ -19,7 +19,9 @@ use winapi::{
 use crate::upnp::Network;
 
 const MAX_ADAPTER_ADDRESS_LENGTH: usize = 8;
-const WORKING_BUFFER_SIZEL: SIZE_T = 15000;
+const INITIAL_BUFFER_SIZE: usize = 15 * 1024;
+const MAX_BUFFER_SIZE: usize = 16 * 1024 * 1024;
+const MAX_RETRIES: usize = 6;
 
 #[repr(C)]
 struct LengthIfIndex {
@@ -99,48 +101,98 @@ unsafe extern "system" {
     ) -> ULONG;
 }
 
-pub fn get_local_net_state() -> io::Result<Vec<Network>> {
-    let mut new_size: ULONG = WORKING_BUFFER_SIZEL as ULONG;
-    // free it when leave this function
-    let mut p_adapter: *mut IpAdapterAddresses;
+struct ProcessHeapBuf {
+    ptr: *mut u8,
+    size: usize,
+}
 
-    loop {
-        unsafe {
-            // https://docs.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapalloc
-            p_adapter =
-                HeapAlloc(GetProcessHeap(), 0, WORKING_BUFFER_SIZEL) as *mut IpAdapterAddresses;
-            if p_adapter.is_null() {
-                return Err(io::Error::new(io::ErrorKind::Other, "Failed: malloc!"));
-            }
-            let res_code = GetAdaptersAddresses(
+impl ProcessHeapBuf {
+    fn alloc(size: usize) -> io::Result<Self> {
+        if size == 0 || size > MAX_BUFFER_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid GetAdaptersAddresses buffer size: {size}"),
+            ));
+        }
+        // https://docs.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapalloc
+        let ptr = unsafe { HeapAlloc(GetProcessHeap(), 0, size as SIZE_T) } as *mut u8;
+        if ptr.is_null() {
+            return Err(io::Error::other("Failed: HeapAlloc!"));
+        }
+        Ok(Self { ptr, size })
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut IpAdapterAddresses {
+        self.ptr as *mut IpAdapterAddresses
+    }
+}
+
+impl Drop for ProcessHeapBuf {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // https://docs.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapfree#return-value
+            let _ignore = unsafe { HeapFree(GetProcessHeap(), 0, self.ptr as LPVOID) };
+            self.ptr = ptr::null_mut();
+        }
+    }
+}
+
+fn next_retry_buffer_size(current_size: usize, reported_size: ULONG) -> Option<usize> {
+    let reported = reported_size as usize;
+    if reported > MAX_BUFFER_SIZE || reported > ULONG::MAX as usize {
+        return None;
+    }
+    let doubled = current_size.saturating_mul(2).min(MAX_BUFFER_SIZE);
+    let next = reported.max(doubled);
+    if next <= current_size || next > MAX_BUFFER_SIZE || next > ULONG::MAX as usize {
+        None
+    } else {
+        Some(next)
+    }
+}
+
+pub fn get_local_net_state() -> io::Result<Vec<Network>> {
+    let mut buf_size = INITIAL_BUFFER_SIZE;
+    let mut adapter_buf = None;
+
+    for _ in 0..MAX_RETRIES {
+        let mut buf = ProcessHeapBuf::alloc(buf_size)?;
+        let mut out_len = buf.size as ULONG;
+        let res_code = unsafe {
+            GetAdaptersAddresses(
                 2,               // ipv4
-                0x0002 as ULONG, // ipv4
+                0x0002 as ULONG, // GAA_FLAG_SKIP_ANYCAST
                 ptr::null(),
-                p_adapter,
-                &mut new_size as *mut ULONG,
-            );
-            match res_code {
-                // 0
-                ERROR_SUCCESS => break,
-                // 111, retry
-                ERROR_BUFFER_OVERFLOW => {
-                    new_size *= 2;
-                    let res = HeapFree(GetProcessHeap(), 0, p_adapter as LPVOID);
-                    if res == 0 {
-                        return Err(io::Error::new(io::ErrorKind::Other, "Failed: HeapFree!"));
-                    }
-                    continue;
-                }
-                _ => {
-                    return Err(io::Error::last_os_error());
-                }
+                buf.as_mut_ptr(),
+                &mut out_len as *mut ULONG,
+            )
+        };
+        match res_code {
+            // 0
+            ERROR_SUCCESS => {
+                adapter_buf = Some(buf);
+                break;
+            }
+            // 111, retry with a larger allocation
+            ERROR_BUFFER_OVERFLOW => {
+                buf_size = next_retry_buffer_size(buf_size, out_len).ok_or_else(|| {
+                    io::Error::other("GetAdaptersAddresses buffer size limit exceeded")
+                })?;
+                continue;
+            }
+            code => {
+                return Err(io::Error::from_raw_os_error(code as i32));
             }
         }
     }
 
+    let mut adapter_buf = adapter_buf.ok_or_else(|| {
+        io::Error::other("GetAdaptersAddresses exceeded retry limit on buffer overflow")
+    })?;
+
     let mut result = Vec::new();
     unsafe {
-        let mut cur_p_adapter = p_adapter;
+        let mut cur_p_adapter = adapter_buf.as_mut_ptr();
         while !cur_p_adapter.is_null() {
             let friendly_name = u16_array_to_string((*cur_p_adapter).friendly_name).to_lowercase();
             // Filter docker virtual NIC and lo
@@ -152,12 +204,10 @@ pub fn get_local_net_state() -> io::Result<Vec<Network>> {
             // ip
             let mut cur_p_addr = (*cur_p_adapter).first_unicass_address;
             while !cur_p_addr.is_null() {
-                if let Some(address) = parse_addr((*cur_p_addr).address.lp_sockaddr) {
-                    result.push(Network {
-                        address,
-                        net_mask: netmask_v4((*cur_p_addr).on_link_prefix_length)
-                            .expect("Invalid subnet mask"),
-                    });
+                if let Some(address) = parse_addr((*cur_p_addr).address.lp_sockaddr)
+                    && let Some(net_mask) = netmask_v4((*cur_p_addr).on_link_prefix_length)
+                {
+                    result.push(Network { address, net_mask });
                 }
 
                 // next addr
@@ -169,13 +219,6 @@ pub fn get_local_net_state() -> io::Result<Vec<Network>> {
         }
     }
 
-    unsafe {
-        // https://docs.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapfree#return-value
-        let res = HeapFree(GetProcessHeap(), 0, p_adapter as LPVOID);
-        if res == 0 {
-            return Err(io::Error::new(io::ErrorKind::Other, "Failed: HeapFree!"));
-        }
-    }
     Ok(result)
 }
 
@@ -236,7 +279,11 @@ fn netmask_v4(bits: u8) -> Option<Ipv4Addr> {
 
 #[cfg(test)]
 mod test {
-    use super::{Ipv4Addr, netmask_v4};
+    use super::{
+        INITIAL_BUFFER_SIZE, Ipv4Addr, MAX_BUFFER_SIZE, ULONG, netmask_v4, next_retry_buffer_size,
+        parse_addr,
+    };
+    use std::ptr;
 
     #[test]
     fn netmask_v4_test() {
@@ -276,6 +323,34 @@ mod test {
             (32, "255.255.255.255"),
         ]
         .into_iter()
-        .for_each(|(i, addr)| assert_eq!(netmask_v4(i), addr.parse::<Ipv4Addr>().ok()))
+        .for_each(|(i, addr)| assert_eq!(netmask_v4(i), addr.parse::<Ipv4Addr>().ok()));
+
+        assert_eq!(netmask_v4(33), None);
+        assert_eq!(netmask_v4(255), None);
+        assert_eq!(parse_addr(ptr::null()), None);
+    }
+
+    #[test]
+    fn retry_buffer_size_grows_safely_and_enforces_cap() {
+        assert_eq!(
+            next_retry_buffer_size(INITIAL_BUFFER_SIZE, 20_000),
+            Some(INITIAL_BUFFER_SIZE * 2)
+        );
+        assert_eq!(
+            next_retry_buffer_size(INITIAL_BUFFER_SIZE, 64 * 1024),
+            Some(64 * 1024)
+        );
+        assert_eq!(
+            next_retry_buffer_size(MAX_BUFFER_SIZE, MAX_BUFFER_SIZE as ULONG),
+            None
+        );
+        assert_eq!(
+            next_retry_buffer_size(INITIAL_BUFFER_SIZE, (MAX_BUFFER_SIZE + 1) as ULONG),
+            None
+        );
+        assert_eq!(
+            next_retry_buffer_size(MAX_BUFFER_SIZE - 1024, (MAX_BUFFER_SIZE - 512) as ULONG),
+            Some(MAX_BUFFER_SIZE)
+        );
     }
 }
