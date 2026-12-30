@@ -359,42 +359,110 @@ impl Stream for TcpBaseListener {
     }
 }
 
+fn canonicalize_socket_addr(addr: SocketAddr) -> SocketAddr {
+    SocketAddr::new(addr.ip().to_canonical(), addr.port())
+}
+
+fn is_trusted_proxy(trusted_proxies: &[IpAddr], ip: IpAddr) -> bool {
+    let canonical = ip.to_canonical();
+    trusted_proxies
+        .iter()
+        .any(|proxy| proxy.to_canonical() == canonical)
+}
+
+async fn peek_exact_16(stream: &TcpStream, timeout: Duration) -> std::result::Result<[u8; 16], ()> {
+    let mut peek_buf = [0u8; 16];
+    let now = std::time::Instant::now();
+    loop {
+        match stream.peek(&mut peek_buf).await {
+            Ok(16) => return Ok(peek_buf),
+            Ok(0) => {
+                debug!("stream closed while peeking 16 bytes");
+                return Err(());
+            }
+            Ok(_) => {
+                if now.elapsed() > timeout {
+                    debug!(
+                        "In the timeout range, stream can't read more than 16 byte data, \
+                         We need to give up this suspected offensive stream"
+                    );
+                    return Err(());
+                }
+            }
+            Err(e) => {
+                debug!("stream encountered err: {}, close unexpectedly", e);
+                return Err(());
+            }
+        }
+    }
+}
+
+#[cfg(any(feature = "ws", feature = "tls"))]
+async fn maybe_parse_proxy_and_repeek(
+    stream: &mut TcpStream,
+    timeout: Duration,
+    remote_address: &mut SocketAddr,
+    trusted_proxies: &[IpAddr],
+    proxy_parsed: &mut bool,
+    peek_buf: [u8; 16],
+) -> std::result::Result<[u8; 16], ()> {
+    if *proxy_parsed || !is_trusted_proxy(trusted_proxies, remote_address.ip()) {
+        return Ok(peek_buf);
+    }
+
+    match crate::runtime::timeout(timeout, parse_proxy_protocol(stream)).await {
+        Ok(ProxyProtocolResult::Success(addr)) => {
+            let addr = canonicalize_socket_addr(addr);
+            debug!(
+                "PROXY protocol parsed successfully: {} -> {}",
+                remote_address, addr
+            );
+            *proxy_parsed = true;
+            *remote_address = addr;
+            peek_exact_16(stream, timeout).await
+        }
+        Ok(ProxyProtocolResult::NotProxyProtocol) => {
+            debug!("Not a PROXY protocol connection from {}", remote_address);
+            *proxy_parsed = true;
+            Ok(peek_buf)
+        }
+        Ok(ProxyProtocolResult::Error(e)) => {
+            log::warn!(
+                "PROXY protocol parse error from trusted proxy {}: {}",
+                remote_address,
+                e
+            );
+            Err(())
+        }
+        Err(_) => {
+            log::warn!(
+                "PROXY protocol parse timeout from trusted proxy {}",
+                remote_address
+            );
+            Err(())
+        }
+    }
+}
+
 async fn protocol_select(
     mut stream: TcpStream,
     timeout: Duration,
     #[allow(unused_mut)] mut upgrade_mode: UpgradeModeEnum,
     mut sender: Sender<(Multiaddr, MultiStream)>,
-    #[allow(unused_mut)] mut remote_address: SocketAddr,
+    mut remote_address: SocketAddr,
     trusted_proxies: Arc<Vec<IpAddr>>,
     #[cfg(feature = "tls")] acceptor: TlsAcceptor,
 ) {
-    let mut peek_buf = [0u8; 16];
-    let now = std::time::Instant::now();
-    loop {
-        match stream.peek(&mut peek_buf).await {
-            Ok(n) => {
-                if n != 16 {
-                    if now.elapsed() > timeout {
-                        debug!(
-                            "In the timeout range, stream can't read more than 16 byte data, 
-                        We need to give up this suspected offensive stream"
-                        );
-                        return;
-                    } else {
-                        continue;
-                    }
-                }
-                break;
-            }
-            Err(e) => {
-                debug!("stream encountered err: {}, close unexpectedly", e);
-                return;
-            }
-        }
-    }
+    remote_address = canonicalize_socket_addr(remote_address);
+
+    #[allow(unused_mut, unused_variables)]
+    let mut peek_buf = match peek_exact_16(&stream, timeout).await {
+        Ok(buf) => buf,
+        Err(()) => return,
+    };
 
     // Track whether PROXY protocol has been parsed (to avoid double parsing when
-    // TcpAndTls continues to OnlyTcp or OnlyTls)
+    // TcpAndWs / TcpAndTls / All continues to a narrower mode)
     #[allow(unused_mut)]
     let mut proxy_parsed = false;
 
@@ -404,7 +472,7 @@ async fn protocol_select(
             UpgradeModeEnum::OnlyTcp => {
                 // Check if connection is from trusted proxy and try to parse PROXY protocol
                 if !proxy_parsed
-                    && trusted_proxies.contains(&remote_address.ip())
+                    && is_trusted_proxy(&trusted_proxies, remote_address.ip())
                     && try_parse_proxy_protocol(&mut stream, timeout, &mut remote_address)
                         .await
                         .is_err()
@@ -426,8 +494,19 @@ async fn protocol_select(
             }
             #[cfg(feature = "ws")]
             UpgradeModeEnum::OnlyWs => {
+                // If PROXY protocol has not been checked yet (direct OnlyWs listener behind an
+                // L4 PROXY forwarder), strip it before WebSocket upgrade / X-Forwarded-For parsing.
+                if !proxy_parsed
+                    && is_trusted_proxy(&trusted_proxies, remote_address.ip())
+                    && try_parse_proxy_protocol(&mut stream, timeout, &mut remote_address)
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+
                 // Check if connection is from trusted proxy and try to extract X-Forwarded-For
-                if trusted_proxies.contains(&remote_address.ip()) {
+                if is_trusted_proxy(&trusted_proxies, remote_address.ip()) {
                     remote_address =
                         extract_forwarded_for_from_ws_handshake(&stream, remote_address).await;
                 }
@@ -459,7 +538,7 @@ async fn protocol_select(
             UpgradeModeEnum::OnlyTls => {
                 // Check if connection is from trusted proxy and try to parse PROXY protocol
                 if !proxy_parsed
-                    && trusted_proxies.contains(&remote_address.ip())
+                    && is_trusted_proxy(&trusted_proxies, remote_address.ip())
                     && try_parse_proxy_protocol(&mut stream, timeout, &mut remote_address)
                         .await
                         .is_err()
@@ -491,62 +570,18 @@ async fn protocol_select(
             #[cfg(feature = "tls")]
             UpgradeModeEnum::TcpAndTls => {
                 // Parse PROXY protocol first if from trusted proxy, then re-peek for protocol detection
-                let current_peek_buf = if trusted_proxies.contains(&remote_address.ip()) {
-                    match crate::runtime::timeout(timeout, parse_proxy_protocol(&mut stream)).await
-                    {
-                        Ok(ProxyProtocolResult::Success(addr)) => {
-                            debug!(
-                                "PROXY protocol parsed successfully: {} -> {}",
-                                remote_address, addr
-                            );
-                            proxy_parsed = true;
-                            remote_address = addr;
-                            // After parsing PROXY protocol, we need to peek fresh data
-                            let mut new_peek_buf = [0u8; 16];
-                            let peek_now = std::time::Instant::now();
-                            loop {
-                                match stream.peek(&mut new_peek_buf).await {
-                                    Ok(n) if n == 16 => break,
-                                    Ok(_) => {
-                                        if peek_now.elapsed() > timeout {
-                                            debug!(
-                                                "Failed to peek 16 bytes after PROXY protocol parsing"
-                                            );
-                                            return;
-                                        }
-                                        continue;
-                                    }
-                                    Err(e) => {
-                                        debug!("stream encountered err after PROXY parsing: {}", e);
-                                        return;
-                                    }
-                                }
-                            }
-                            new_peek_buf
-                        }
-                        Ok(ProxyProtocolResult::NotProxyProtocol) => {
-                            debug!("Not a PROXY protocol connection from {}", remote_address);
-                            proxy_parsed = true;
-                            peek_buf
-                        }
-                        Ok(ProxyProtocolResult::Error(e)) => {
-                            log::warn!(
-                                "PROXY protocol parse error from trusted proxy {}: {}",
-                                remote_address,
-                                e
-                            );
-                            return;
-                        }
-                        Err(_) => {
-                            log::warn!(
-                                "PROXY protocol parse timeout from trusted proxy {}",
-                                remote_address
-                            );
-                            return;
-                        }
-                    }
-                } else {
-                    peek_buf
+                peek_buf = match maybe_parse_proxy_and_repeek(
+                    &mut stream,
+                    timeout,
+                    &mut remote_address,
+                    &trusted_proxies,
+                    &mut proxy_parsed,
+                    peek_buf,
+                )
+                .await
+                {
+                    Ok(buf) => buf,
+                    Err(()) => return,
                 };
 
                 // The first sixteen bytes of secio's Propose message's mode is fixed
@@ -559,18 +594,14 @@ async fn protocol_select(
                 // LengthDelimitedCodec header is big-end total len
                 // molecule propose header is little-end total len
                 // rand start offset is 24 = (5(feild count) + 1(total len))* 4
-                let length_delimited_header = u32::from_be_bytes(
-                    TryInto::<[u8; 4]>::try_into(&current_peek_buf[..4]).unwrap(),
-                );
-                let molecule_header = u32::from_le_bytes(
-                    TryInto::<[u8; 4]>::try_into(&current_peek_buf[4..8]).unwrap(),
-                );
-                let rand_start = u32::from_le_bytes(
-                    TryInto::<[u8; 4]>::try_into(&current_peek_buf[8..12]).unwrap(),
-                );
-                let rand_end = u32::from_le_bytes(
-                    TryInto::<[u8; 4]>::try_into(&current_peek_buf[12..16]).unwrap(),
-                );
+                let length_delimited_header =
+                    u32::from_be_bytes(TryInto::<[u8; 4]>::try_into(&peek_buf[..4]).unwrap());
+                let molecule_header =
+                    u32::from_le_bytes(TryInto::<[u8; 4]>::try_into(&peek_buf[4..8]).unwrap());
+                let rand_start =
+                    u32::from_le_bytes(TryInto::<[u8; 4]>::try_into(&peek_buf[8..12]).unwrap());
+                let rand_end =
+                    u32::from_le_bytes(TryInto::<[u8; 4]>::try_into(&peek_buf[12..16]).unwrap());
 
                 // The first twelve bytes of yamux's message's mode is fixed
                 // it's bytes like follow:
@@ -584,14 +615,12 @@ async fn protocol_select(
                 // open window message stream id = 0x1(client standard implementation, but does not check, but can't be zero), ping message steam id = 0x0
                 // header_len is not a fixed value.
                 // It may be the ping_id or the window length value expressed in windowupdate.
-                let yamux_version = current_peek_buf[0];
-                let yamux_ty = current_peek_buf[1];
-                let yamux_flags = u16::from_be_bytes(
-                    TryInto::<[u8; 2]>::try_into(&current_peek_buf[2..4]).unwrap(),
-                );
-                let yamux_stream_id = u32::from_be_bytes(
-                    TryInto::<[u8; 4]>::try_into(&current_peek_buf[4..8]).unwrap(),
-                );
+                let yamux_version = peek_buf[0];
+                let yamux_ty = peek_buf[1];
+                let yamux_flags =
+                    u16::from_be_bytes(TryInto::<[u8; 2]>::try_into(&peek_buf[2..4]).unwrap());
+                let yamux_stream_id =
+                    u32::from_be_bytes(TryInto::<[u8; 4]>::try_into(&peek_buf[4..8]).unwrap());
 
                 if (length_delimited_header == molecule_header
                     && rand_start == 24
@@ -611,6 +640,21 @@ async fn protocol_select(
             }
             #[cfg(feature = "ws")]
             UpgradeModeEnum::TcpAndWs => {
+                // Parse PROXY protocol first if from trusted proxy, then re-peek for HTTP/WS detection
+                peek_buf = match maybe_parse_proxy_and_repeek(
+                    &mut stream,
+                    timeout,
+                    &mut remote_address,
+                    &trusted_proxies,
+                    &mut proxy_parsed,
+                    peek_buf,
+                )
+                .await
+                {
+                    Ok(buf) => buf,
+                    Err(()) => return,
+                };
+
                 let mut headers = [httparse::EMPTY_HEADER; 16];
                 let mut req = httparse::Request::new(&mut headers);
 
@@ -627,6 +671,21 @@ async fn protocol_select(
             }
             #[cfg(all(feature = "ws", feature = "tls"))]
             UpgradeModeEnum::All => {
+                // Parse PROXY protocol first if from trusted proxy, then re-peek for protocol detection
+                peek_buf = match maybe_parse_proxy_and_repeek(
+                    &mut stream,
+                    timeout,
+                    &mut remote_address,
+                    &trusted_proxies,
+                    &mut proxy_parsed,
+                    peek_buf,
+                )
+                .await
+                {
+                    Ok(buf) => buf,
+                    Err(()) => return,
+                };
+
                 let mut headers = [httparse::EMPTY_HEADER; 16];
                 let mut req = httparse::Request::new(&mut headers);
 
@@ -654,6 +713,7 @@ async fn try_parse_proxy_protocol(
 ) -> std::result::Result<(), ()> {
     match crate::runtime::timeout(timeout, parse_proxy_protocol(stream)).await {
         Ok(ProxyProtocolResult::Success(addr)) => {
+            let addr = canonicalize_socket_addr(addr);
             debug!(
                 "PROXY protocol parsed successfully: {} -> {}",
                 remote_address, addr
@@ -750,10 +810,237 @@ async fn extract_forwarded_for_from_ws_handshake(
     match forwarded_ip {
         Some(ip) => {
             // Use X-Forwarded-Port if available, otherwise fallback to the original port
+            let ip = ip.to_canonical();
             let port = forwarded_port.unwrap_or(fallback_address.port());
             debug!("X-Forwarded-For header found: {}:{}", ip, port);
             SocketAddr::new(ip, port)
         }
-        None => fallback_address,
+        None => canonicalize_socket_addr(fallback_address),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::StreamExt;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[cfg(feature = "tls")]
+    fn test_tls_acceptor() -> TlsAcceptor {
+        TlsAcceptor::from(Arc::new(default_tls_server_config()))
+    }
+
+    async fn connected_tcp_pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        (client, server)
+    }
+
+    #[cfg(feature = "ws")]
+    fn build_proxy_v2_ipv4_header(src_ip: [u8; 4], src_port: u16) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(28);
+        buf.extend_from_slice(&[
+            0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
+        ]);
+        buf.push(0x21); // version 2, PROXY command
+        buf.push(0x11); // AF_INET, STREAM
+        buf.extend_from_slice(&12u16.to_be_bytes()); // addr_len = 12
+        buf.extend_from_slice(&src_ip);
+        buf.extend_from_slice(&[127, 0, 0, 1]);
+        buf.extend_from_slice(&src_port.to_be_bytes());
+        buf.extend_from_slice(&8115u16.to_be_bytes());
+        buf
+    }
+
+    #[test]
+    fn test_is_trusted_proxy_canonicalizes_ipv4_mapped_ipv6() {
+        let trusted_v4 = vec![
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ];
+        assert!(is_trusted_proxy(
+            &trusted_v4,
+            "::ffff:127.0.0.1".parse().unwrap()
+        ));
+        assert!(is_trusted_proxy(&trusted_v4, "127.0.0.1".parse().unwrap()));
+        assert!(is_trusted_proxy(&trusted_v4, "::1".parse().unwrap()));
+        assert!(!is_trusted_proxy(
+            &trusted_v4,
+            "::ffff:10.0.0.2".parse().unwrap()
+        ));
+
+        let trusted_mapped = vec!["::ffff:10.0.0.1".parse().unwrap()];
+        assert!(is_trusted_proxy(
+            &trusted_mapped,
+            "10.0.0.1".parse().unwrap()
+        ));
+        assert!(is_trusted_proxy(
+            &trusted_mapped,
+            "::ffff:10.0.0.1".parse().unwrap()
+        ));
+        assert!(!is_trusted_proxy(
+            &trusted_mapped,
+            "10.0.0.2".parse().unwrap()
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_dual_stack_ipv4_mapped_proxy_tcp_parses_proxy_v1() {
+        let (mut client, server) = connected_tcp_pair().await;
+        let (tx, mut rx) = mpsc::channel(1);
+        let trusted = Arc::new(vec![
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ]);
+        let mapped_proxy_addr: SocketAddr = "[::ffff:127.0.0.1]:54321".parse().unwrap();
+
+        let task = tokio::spawn(protocol_select(
+            server,
+            Duration::from_secs(5),
+            UpgradeModeEnum::OnlyTcp,
+            tx,
+            mapped_proxy_addr,
+            trusted,
+            #[cfg(feature = "tls")]
+            test_tls_acceptor(),
+        ));
+
+        let payload = b"0123456789abcdef";
+        client
+            .write_all(b"PROXY TCP4 198.51.100.7 127.0.0.1 40000 8115\r\n")
+            .await
+            .unwrap();
+        client.write_all(payload).await.unwrap();
+
+        let (addr, stream) = rx.next().await.expect("expected accepted TCP stream");
+        assert_eq!(addr, "/ip4/198.51.100.7/tcp/40000".parse().unwrap());
+        match stream {
+            MultiStream::Tcp(mut tcp) => {
+                let mut buf = [0u8; 16];
+                tcp.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, payload);
+            }
+            _ => panic!("expected MultiStream::Tcp"),
+        }
+        task.await.unwrap();
+    }
+
+    #[cfg(feature = "ws")]
+    #[tokio::test]
+    async fn test_dual_stack_ipv4_mapped_proxy_ws_extracts_xff() {
+        let (mut client, server) = connected_tcp_pair().await;
+        let (tx, mut rx) = mpsc::channel(1);
+        let trusted = Arc::new(vec![
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ]);
+        let mapped_proxy_addr: SocketAddr = "[::ffff:127.0.0.1]:54321".parse().unwrap();
+
+        let task = tokio::spawn(protocol_select(
+            server,
+            Duration::from_secs(5),
+            UpgradeModeEnum::TcpAndWs,
+            tx,
+            mapped_proxy_addr,
+            trusted,
+            #[cfg(feature = "tls")]
+            test_tls_acceptor(),
+        ));
+
+        let ws_req = concat!(
+            "GET / HTTP/1.1\r\n",
+            "Host: localhost\r\n",
+            "Upgrade: websocket\r\n",
+            "Connection: Upgrade\r\n",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+            "Sec-WebSocket-Version: 13\r\n",
+            "X-Forwarded-For: ::ffff:203.0.113.42\r\n",
+            "X-Forwarded-Port: 44444\r\n",
+            "\r\n"
+        );
+        client.write_all(ws_req.as_bytes()).await.unwrap();
+
+        let (addr, stream) = rx.next().await.expect("expected accepted WS stream");
+        assert_eq!(addr, "/ip4/203.0.113.42/tcp/44444/ws".parse().unwrap());
+        assert!(matches!(stream, MultiStream::Ws(_)));
+        task.await.unwrap();
+    }
+
+    #[cfg(feature = "ws")]
+    #[tokio::test]
+    async fn test_tcp_and_ws_proxy_v1_and_v2_wrapped_websocket() {
+        let trusted = Arc::new(vec![
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ]);
+        let mapped_proxy_addr: SocketAddr = "[::ffff:127.0.0.1]:54321".parse().unwrap();
+        let ws_req = concat!(
+            "GET / HTTP/1.1\r\n",
+            "Host: localhost\r\n",
+            "Upgrade: websocket\r\n",
+            "Connection: Upgrade\r\n",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+            "Sec-WebSocket-Version: 13\r\n",
+            "X-Forwarded-For: 1.2.3.4\r\n",
+            "\r\n"
+        );
+
+        let mut cases: Vec<(UpgradeModeEnum, Vec<u8>, &str)> = vec![
+            (
+                UpgradeModeEnum::TcpAndWs,
+                b"PROXY TCP4 203.0.113.9 127.0.0.1 41001 8115\r\n".to_vec(),
+                "/ip4/203.0.113.9/tcp/41001/ws",
+            ),
+            (
+                UpgradeModeEnum::TcpAndWs,
+                build_proxy_v2_ipv4_header([203, 0, 113, 10], 41002),
+                "/ip4/203.0.113.10/tcp/41002/ws",
+            ),
+            (
+                UpgradeModeEnum::OnlyWs,
+                build_proxy_v2_ipv4_header([203, 0, 113, 11], 41003),
+                "/ip4/203.0.113.11/tcp/41003/ws",
+            ),
+        ];
+
+        #[cfg(feature = "tls")]
+        {
+            cases.push((
+                UpgradeModeEnum::All,
+                b"PROXY TCP6 ::ffff:203.0.113.12 ::ffff:127.0.0.1 41004 8115\r\n".to_vec(),
+                "/ip4/203.0.113.12/tcp/41004/ws",
+            ));
+            cases.push((
+                UpgradeModeEnum::All,
+                build_proxy_v2_ipv4_header([203, 0, 113, 13], 41005),
+                "/ip4/203.0.113.13/tcp/41005/ws",
+            ));
+        }
+
+        for (mode, proxy_header, expected_addr) in cases {
+            let (mut client, server) = connected_tcp_pair().await;
+            let (tx, mut rx) = mpsc::channel(1);
+            let task = tokio::spawn(protocol_select(
+                server,
+                Duration::from_secs(5),
+                mode,
+                tx,
+                mapped_proxy_addr,
+                Arc::clone(&trusted),
+                #[cfg(feature = "tls")]
+                test_tls_acceptor(),
+            ));
+
+            client.write_all(&proxy_header).await.unwrap();
+            client.write_all(ws_req.as_bytes()).await.unwrap();
+
+            let (addr, stream) = rx.next().await.expect("expected accepted WS stream");
+            assert_eq!(addr, expected_addr.parse().unwrap());
+            assert!(matches!(stream, MultiStream::Ws(_)));
+            task.await.unwrap();
+        }
     }
 }

@@ -126,7 +126,7 @@ pub fn multiaddr_to_socketaddr(addr: &Multiaddr) -> Option<SocketAddr> {
 
 /// convert socket address to multiaddr
 pub fn socketaddr_to_multiaddr(address: SocketAddr) -> Multiaddr {
-    let proto = match address.ip() {
+    let proto = match address.ip().to_canonical() {
         IpAddr::V4(ip) => Protocol::Ip4(ip),
         IpAddr::V6(ip) => Protocol::Ip6(ip),
     };
@@ -271,5 +271,19 @@ mod test {
             .parse()
             .unwrap();
         multiaddr_to_socketaddr(&addr).unwrap();
+    }
+
+    #[test]
+    fn socketaddr_to_multiaddr_canonicalizes_ipv4_mapped_ipv6() {
+        use crate::utils::socketaddr_to_multiaddr;
+        use std::net::SocketAddr;
+
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:8115".parse().unwrap();
+        let expected: Multiaddr = "/ip4/127.0.0.1/tcp/8115".parse().unwrap();
+        assert_eq!(socketaddr_to_multiaddr(mapped), expected);
+
+        let native_v6: SocketAddr = "[::1]:8115".parse().unwrap();
+        let expected_v6: Multiaddr = "/ip6/::1/tcp/8115".parse().unwrap();
+        assert_eq!(socketaddr_to_multiaddr(native_v6), expected_v6);
     }
 }

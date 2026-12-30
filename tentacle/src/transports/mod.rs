@@ -159,7 +159,12 @@ mod os {
                 listens_upgrade_modes: Arc::new(crate::lock::Mutex::new(Default::default())),
                 #[cfg(feature = "tls")]
                 tls_config: None,
-                trusted_proxies: Arc::new(trusted_proxies),
+                trusted_proxies: Arc::new(
+                    trusted_proxies
+                        .into_iter()
+                        .map(|ip| ip.to_canonical())
+                        .collect(),
+                ),
             }
         }
 
