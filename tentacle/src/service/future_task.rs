@@ -17,6 +17,30 @@ use std::{
 pub(crate) type FutureTaskId = u64;
 pub(crate) type BoxedFutureTask = Pin<Box<dyn Future<Output = ()> + 'static + Send>>;
 
+struct TaskFinishGuard {
+    task_id: FutureTaskId,
+    id_sender: Option<mpsc::Sender<FutureTaskId>>,
+}
+
+impl Drop for TaskFinishGuard {
+    fn drop(&mut self) {
+        if let Some(mut id_sender) = self.id_sender.take() {
+            let task_id = self.task_id;
+            if let Err(err) = id_sender.try_send(task_id) {
+                if err.is_full() {
+                    crate::runtime::spawn(async move {
+                        if id_sender.send(task_id).await.is_err() {
+                            trace!("future task({}) send back err", task_id);
+                        }
+                    });
+                } else {
+                    trace!("future task({}) send back err", task_id);
+                }
+            }
+        }
+    }
+}
+
 /// A future task manager
 pub(crate) struct FutureTaskManager {
     signals: IntMap<FutureTaskId, oneshot::Sender<()>>,
@@ -58,11 +82,17 @@ impl FutureTaskManager {
         }
 
         let task_id = self.next_id;
-        let mut id_sender = self.id_sender.clone();
+        let id_sender = self.id_sender.clone();
         crate::runtime::spawn(async move {
+            let mut guard = TaskFinishGuard {
+                task_id,
+                id_sender: Some(id_sender),
+            };
             future::select(task, receiver).await;
             trace!("future task({}) finished", task_id);
-            if id_sender.send(task_id).await.is_err() {
+            if let Some(mut id_sender) = guard.id_sender.take()
+                && id_sender.send(task_id).await.is_err()
+            {
                 trace!("future task({}) send back err", task_id)
             }
         });
@@ -224,5 +254,36 @@ mod test {
         assert_eq!(signals_len.load(Ordering::SeqCst), 0);
 
         handle.join().unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_panicking_task_cleans_up_signal() {
+        let (mut sender, receiver) = channel(16);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let mut manager = FutureTaskManager::new(receiver, shutdown);
+
+        sender
+            .send(Box::pin(async {
+                if true {
+                    panic!("simulated future task panic");
+                }
+            }) as BoxedFutureTask)
+            .await
+            .unwrap();
+
+        // Keep `sender` open while driving manager so `id_receiver` receives cleanup.
+        let deadline = tokio::time::Instant::now() + time::Duration::from_secs(2);
+        while !manager.signals.is_empty() || manager.next_id == 0 {
+            if tokio::time::Instant::now() >= deadline {
+                panic!(
+                    "FutureTaskManager::signals leaked after task panic: len={}",
+                    manager.signals.len()
+                );
+            }
+            let _ignore =
+                tokio::time::timeout(time::Duration::from_millis(20), manager.next()).await;
+        }
+        assert_eq!(manager.signals.len(), 0);
+        drop(sender);
     }
 }

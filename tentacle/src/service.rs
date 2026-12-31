@@ -5,6 +5,7 @@ use secio::KeyProvider;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
+    io,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -157,6 +158,49 @@ struct InnerService<K> {
         Option<futures::channel::oneshot::Sender<()>>,
         crate::runtime::JoinHandle<()>,
     )>,
+}
+
+/// Ensures that if an outbound dial task panics or is dropped before sending a
+/// terminal `SessionEvent`, `InnerService` still receives `SessionEvent::DialError`
+/// to remove the entry from `dial_protocols`, decrement `state`, and notify callers.
+struct DialCleanupGuard {
+    address: Option<Multiaddr>,
+    sender: Option<mpsc::Sender<SessionEvent>>,
+}
+
+impl DialCleanupGuard {
+    fn new(address: Multiaddr, sender: mpsc::Sender<SessionEvent>) -> Self {
+        Self {
+            address: Some(address),
+            sender: Some(sender),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.address = None;
+        self.sender = None;
+    }
+}
+
+impl Drop for DialCleanupGuard {
+    fn drop(&mut self) {
+        if let (Some(address), Some(mut sender)) = (self.address.take(), self.sender.take()) {
+            let event = SessionEvent::DialError {
+                address,
+                error: TransportErrorKind::Io(io::Error::other("dial task aborted unexpectedly")),
+            };
+            if let Err(err) = sender.try_send(event)
+                && err.is_full()
+            {
+                let event = err.into_inner();
+                crate::runtime::spawn(async move {
+                    if let Err(send_err) = sender.send(event).await {
+                        error!("dial cleanup event send back error: {:?}", send_err);
+                    }
+                });
+            }
+        }
+    }
 }
 
 /// An abstraction of p2p service, currently only supports TCP/websocket protocol
@@ -507,6 +551,7 @@ where
 
         let mut sender = self.session_event_sender.clone();
         let task = async move {
+            let mut cleanup_guard = DialCleanupGuard::new(address.clone(), sender.clone());
             let result = dial_future.await;
 
             match result {
@@ -522,8 +567,10 @@ where
                     }
                     .handshake(incoming)
                     .await;
+                    cleanup_guard.disarm();
                 }
                 Err(error) => {
+                    cleanup_guard.disarm();
                     if let Err(err) = sender
                         .send(SessionEvent::DialError { address, error })
                         .await
@@ -580,6 +627,7 @@ where
 
         let mut sender = self.session_event_sender.clone();
         let task = async move {
+            let mut cleanup_guard = DialCleanupGuard::new(address.clone(), sender.clone());
             match endpoint.dial_dyn(address.clone()).await {
                 Ok(handshake) => {
                     let public_key = handshake.remote_pubkey().clone();
@@ -590,6 +638,7 @@ where
                         listen_address: None,
                         ty: SessionType::Outbound,
                     });
+                    cleanup_guard.disarm();
                     if let Err(err) = sender.send(event).await {
                         error!("quic dial result send back error: {:?}", err);
                     }
@@ -599,6 +648,7 @@ where
                         address,
                         error: TransportErrorKind::QuicError(error),
                     };
+                    cleanup_guard.disarm();
                     if let Err(err) = sender.send(event).await {
                         error!("quic dial error send back error: {:?}", err);
                     }
@@ -1826,5 +1876,46 @@ where
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod dial_cleanup_tests {
+    use super::DialCleanupGuard;
+    use crate::{multiaddr::Multiaddr, session::SessionEvent};
+    use futures::{StreamExt, channel::mpsc};
+    use std::str::FromStr;
+
+    #[tokio::test]
+    async fn dial_cleanup_guard_emits_dial_error_on_unwind() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let addr = Multiaddr::from_str("/ip4/127.0.0.1/tcp/12345").unwrap();
+        let addr_clone = addr.clone();
+
+        let join = tokio::spawn(async move {
+            let _guard = DialCleanupGuard::new(addr_clone, tx);
+            panic!("simulated dial panic");
+        });
+        assert!(join.await.expect_err("task should panic").is_panic());
+
+        let event = rx
+            .next()
+            .await
+            .expect("DialCleanupGuard must emit SessionEvent::DialError on panic");
+        match event {
+            SessionEvent::DialError { address, .. } => assert_eq!(address, addr),
+            _ => panic!("expected SessionEvent::DialError"),
+        }
+    }
+
+    #[tokio::test]
+    async fn dial_cleanup_guard_emits_nothing_when_disarmed() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let addr = Multiaddr::from_str("/ip4/127.0.0.1/tcp/12345").unwrap();
+        {
+            let mut guard = DialCleanupGuard::new(addr, tx);
+            guard.disarm();
+        }
+        assert!(rx.next().await.is_none());
     }
 }
