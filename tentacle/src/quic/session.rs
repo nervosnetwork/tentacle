@@ -58,7 +58,7 @@ use crate::{
 /// public key recovered from its tentacle identity extension.
 ///
 /// This is what `QuicEndpoint::dial()` returns and what
-/// `QuicListener::accept()` yields. Once the higher-level service has set
+/// `QuicListener::handshake()` yields. Once the higher-level service has set
 /// up a `SessionMeta` for it, the handshake is consumed by
 /// [`QuicSession::new`] to build the full session loop.
 #[derive(Debug)]
@@ -889,6 +889,7 @@ mod tests {
         let server_addr = listener.listen_addr().clone();
 
         let server_task = tokio::spawn(async move {
+            #[allow(deprecated)]
             let (_addr, hs) = listener
                 .accept()
                 .await
