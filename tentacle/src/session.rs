@@ -2,7 +2,7 @@ use futures::{SinkExt, channel::mpsc, prelude::*, stream::iter};
 use log::{debug, error, log_enabled, trace, warn};
 use nohash_hasher::IntMap;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::{self, ErrorKind},
     pin::Pin,
     sync::{Arc, atomic::Ordering},
@@ -52,6 +52,36 @@ where
     U: crate::traits::Codec,
 {
     Framed::from_parts(part).split()
+}
+
+pub(crate) fn poll_next_service_event(
+    receiver: &mut priority_mpsc::Receiver<SessionEvent>,
+    pending_events: &mut VecDeque<(Priority, SessionEvent)>,
+    allow_protocol_message: bool,
+    cx: &mut Context,
+) -> Poll<Option<(Priority, SessionEvent)>> {
+    if allow_protocol_message {
+        if let Some(event) = pending_events.pop_front() {
+            return Poll::Ready(Some(event));
+        }
+        return Pin::new(receiver).as_mut().poll_next(cx);
+    }
+
+    loop {
+        match receiver.poll_next_high(cx) {
+            Poll::Ready(Some(event)) => {
+                if matches!(event, SessionEvent::ProtocolMessage { .. }) {
+                    // Defer quick data while keeping control events (such as
+                    // SessionClose / ProtocolClose) moving ahead of it.
+                    pending_events.push_back((Priority::High, event));
+                } else {
+                    return Poll::Ready(Some((Priority::High, event)));
+                }
+            }
+            Poll::Ready(None) => return Poll::Ready(None),
+            Poll::Pending => return Poll::Pending,
+        }
+    }
 }
 
 /// Event generated/received by the Session
@@ -193,6 +223,7 @@ pub(crate) struct Session {
     service_sender: Buffer<SessionEvent>,
     /// Receive event from service
     service_receiver: priority_mpsc::Receiver<SessionEvent>,
+    pending_service_events: VecDeque<(Priority, SessionEvent)>,
 
     service_proto_senders: IntMap<ProtocolId, Buffer<ServiceProtocolEvent>>,
     session_proto_senders: IntMap<ProtocolId, Buffer<SessionProtocolEvent>>,
@@ -255,6 +286,7 @@ impl Session {
             proto_event_receiver,
             service_sender: Buffer::new(service_sender),
             service_receiver,
+            pending_service_events: VecDeque::new(),
             service_proto_senders: meta.service_proto_senders,
             session_proto_senders: meta.session_proto_senders,
             state: SessionState::Normal,
@@ -360,6 +392,16 @@ impl Session {
             self.service_sender.clear();
             self.state = SessionState::Abnormal;
         }
+    }
+
+    #[inline]
+    fn pending_substream_events(&self) -> usize {
+        self.substreams.values().map(PriorityBuffer::len).sum()
+    }
+
+    #[inline]
+    fn substream_events_full(&self) -> bool {
+        self.pending_substream_events() > self.config.send_event_size()
     }
 
     #[inline]
@@ -661,7 +703,14 @@ impl Session {
     }
 
     fn recv_service(&mut self, cx: &mut Context) -> Poll<Option<()>> {
-        match Pin::new(&mut self.service_receiver).as_mut().poll_next(cx) {
+        let allow_protocol_message = !self.substream_events_full();
+
+        match poll_next_service_event(
+            &mut self.service_receiver,
+            &mut self.pending_service_events,
+            allow_protocol_message,
+            cx,
+        ) {
             Poll::Ready(Some((priority, event))) => {
                 if !self.state.is_normal() {
                     Poll::Ready(None)
@@ -827,11 +876,17 @@ impl Stream for Session {
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
-    use super::split_spawn_framed;
+    use super::{SessionEvent, poll_next_service_event, split_spawn_framed};
     use bytes::{Bytes, BytesMut};
-    use futures::StreamExt;
+    use futures::{StreamExt, task::noop_waker_ref};
+    use std::task::{Context, Poll};
     use tokio::io::duplex;
     use tokio_util::codec::{Encoder, FramedParts, LengthDelimitedCodec};
+
+    use crate::{
+        SessionId,
+        channel::mpsc::{self as priority_mpsc, Priority},
+    };
 
     #[tokio::test]
     async fn split_spawn_framed_reads_buffered_first_frame() {
@@ -853,6 +908,158 @@ mod tests {
             .expect("buffered frame should decode");
 
         assert_eq!(first.freeze(), Bytes::from_static(b"init"));
+    }
+
+    #[test]
+    fn service_backpressure_still_allows_high_priority_close() {
+        let (tx, mut rx) = priority_mpsc::channel(16);
+        tx.try_send(SessionEvent::ProtocolMessage {
+            proto_id: 1.into(),
+            data: Bytes::new(),
+        })
+        .unwrap();
+        tx.try_quick_send(SessionEvent::SessionClose { id: SessionId(1) })
+            .unwrap();
+
+        let waker = noop_waker_ref();
+        let mut cx = Context::from_waker(waker);
+        let mut pending = std::collections::VecDeque::new();
+
+        assert!(matches!(
+            poll_next_service_event(&mut rx, &mut pending, false, &mut cx),
+            Poll::Ready(Some((Priority::High, SessionEvent::SessionClose { .. })))
+        ));
+        assert!(pending.is_empty());
+
+        assert!(matches!(
+            poll_next_service_event(&mut rx, &mut pending, true, &mut cx),
+            Poll::Ready(Some((
+                Priority::Normal,
+                SessionEvent::ProtocolMessage { .. }
+            )))
+        ));
+    }
+
+    #[test]
+    fn service_backpressure_defers_protocol_messages() {
+        let (tx, mut rx) = priority_mpsc::channel(16);
+        tx.try_quick_send(SessionEvent::ProtocolMessage {
+            proto_id: 1.into(),
+            data: Bytes::new(),
+        })
+        .unwrap();
+
+        let waker = noop_waker_ref();
+        let mut cx = Context::from_waker(waker);
+        let mut pending = std::collections::VecDeque::new();
+
+        assert!(matches!(
+            poll_next_service_event(&mut rx, &mut pending, false, &mut cx),
+            Poll::Pending
+        ));
+        assert!(matches!(
+            pending.front(),
+            Some((Priority::High, SessionEvent::ProtocolMessage { .. }))
+        ));
+
+        assert!(matches!(
+            poll_next_service_event(&mut rx, &mut pending, true, &mut cx),
+            Poll::Ready(Some((Priority::High, SessionEvent::ProtocolMessage { .. })))
+        ));
+    }
+
+    #[test]
+    fn service_backpressure_registers_waker_for_future_high_priority_close() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        struct FlagWaker(AtomicBool);
+        impl futures::task::ArcWake for FlagWaker {
+            fn wake_by_ref(arc_self: &Arc<Self>) {
+                arc_self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let (tx, mut rx) = priority_mpsc::channel(16);
+        let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let waker = futures::task::waker_ref(&flag);
+        let mut cx = Context::from_waker(&waker);
+        let mut pending = std::collections::VecDeque::new();
+
+        // Empty high-priority queue under backpressure must register the waker.
+        assert!(matches!(
+            poll_next_service_event(&mut rx, &mut pending, false, &mut cx),
+            Poll::Pending
+        ));
+        assert!(!flag.0.load(Ordering::SeqCst));
+
+        // Enqueueing SessionClose must wake the registered task.
+        tx.try_quick_send(SessionEvent::SessionClose { id: SessionId(1) })
+            .unwrap();
+        assert!(
+            flag.0.load(Ordering::SeqCst),
+            "enqueueing SessionClose after Pending high-priority poll must wake receiver"
+        );
+        assert!(matches!(
+            poll_next_service_event(&mut rx, &mut pending, false, &mut cx),
+            Poll::Ready(Some((Priority::High, SessionEvent::SessionClose { .. })))
+        ));
+    }
+
+    #[test]
+    fn service_backpressure_quick_data_does_not_hide_subsequent_close() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        struct FlagWaker(AtomicBool);
+        impl futures::task::ArcWake for FlagWaker {
+            fn wake_by_ref(arc_self: &Arc<Self>) {
+                arc_self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let (tx, mut rx) = priority_mpsc::channel(16);
+        let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let waker = futures::task::waker_ref(&flag);
+        let mut cx = Context::from_waker(&waker);
+        let mut pending = std::collections::VecDeque::new();
+
+        // 1. Queue quick data ahead of close while data is backpressured.
+        tx.try_quick_send(SessionEvent::ProtocolMessage {
+            proto_id: 1.into(),
+            data: Bytes::from_static(b"quick"),
+        })
+        .unwrap();
+        assert!(matches!(
+            poll_next_service_event(&mut rx, &mut pending, false, &mut cx),
+            Poll::Pending
+        ));
+        assert_eq!(pending.len(), 1);
+        flag.0.store(false, Ordering::SeqCst);
+
+        // 2. Queue SessionClose behind the deferred quick data.
+        tx.try_quick_send(SessionEvent::SessionClose { id: SessionId(1) })
+            .unwrap();
+        assert!(
+            flag.0.load(Ordering::SeqCst),
+            "SessionClose queued behind deferred quick data must wake receiver"
+        );
+
+        // 3. Close must bypass the deferred quick data even while backpressured.
+        assert!(matches!(
+            poll_next_service_event(&mut rx, &mut pending, false, &mut cx),
+            Poll::Ready(Some((Priority::High, SessionEvent::SessionClose { .. })))
+        ));
+
+        // 4. Deferred quick data is still preserved in order once data resumes.
+        assert!(matches!(
+            poll_next_service_event(&mut rx, &mut pending, true, &mut cx),
+            Poll::Ready(Some((Priority::High, SessionEvent::ProtocolMessage { .. })))
+        ));
     }
 }
 

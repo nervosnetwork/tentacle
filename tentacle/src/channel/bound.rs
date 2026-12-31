@@ -591,6 +591,49 @@ impl<T> Receiver<T> {
         }
     }
 
+    fn next_high_message(&mut self) -> Poll<Option<T>> {
+        let inner = self
+            .inner
+            .as_mut()
+            .expect("Receiver::poll_next_high called after `None`");
+
+        match unsafe { inner.quick_message_queue.pop_spin() } {
+            Some(msg) => {
+                self.unpark_one();
+                self.dec_num_messages();
+                Poll::Ready(Some(msg))
+            }
+            None => {
+                let state = decode_state(inner.state.load(SeqCst));
+                if state.is_closed() {
+                    self.inner = None;
+                    Poll::Ready(None)
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+
+    /// Polls for the next high-priority message without draining the
+    /// normal-priority queue, registering `cx.waker()` when empty so future
+    /// high-priority sends wake the receiver.
+    pub(crate) fn poll_next_high(&mut self, cx: &mut Context<'_>) -> Poll<Option<T>> {
+        match self.next_high_message() {
+            Poll::Ready(msg) => {
+                if msg.is_none() {
+                    self.inner = None;
+                }
+                Poll::Ready(msg)
+            }
+            Poll::Pending => {
+                self.inner.as_ref().unwrap().recv_task.register(cx.waker());
+                // Re-check after registering the waker to prevent missed wakeups.
+                self.next_high_message()
+            }
+        }
+    }
+
     fn next_message(&mut self) -> Poll<Option<(Priority, T)>> {
         let inner = self
             .inner

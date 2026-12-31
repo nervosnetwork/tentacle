@@ -20,7 +20,7 @@
 //!   variants and mapped onto `SessionState`.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io,
     pin::Pin,
     sync::{Arc, atomic::Ordering},
@@ -48,7 +48,9 @@ use crate::{
         config::{Meta, SessionConfig},
         future_task::BoxedFutureTask,
     },
-    session::{SessionEvent, SessionMeta, SessionState, split_spawn_framed},
+    session::{
+        SessionEvent, SessionMeta, SessionState, poll_next_service_event, split_spawn_framed,
+    },
     substream::{
         EncodeTagCodec, ProtocolEvent, SubstreamBuilder, SubstreamInner, SubstreamWritePartBuilder,
     },
@@ -126,6 +128,7 @@ pub(crate) struct QuicSession {
     service_sender: Buffer<SessionEvent>,
     /// InnerService → session.
     service_receiver: priority_mpsc::Receiver<SessionEvent>,
+    pending_service_events: VecDeque<(Priority, SessionEvent)>,
 
     service_proto_senders: IntMap<ProtocolId, Buffer<ServiceProtocolEvent>>,
     session_proto_senders: IntMap<ProtocolId, Buffer<SessionProtocolEvent>>,
@@ -191,6 +194,7 @@ impl QuicSession {
             proto_event_receiver,
             service_sender: Buffer::new(service_sender),
             service_receiver,
+            pending_service_events: VecDeque::new(),
             service_proto_senders: meta.service_proto_senders,
             session_proto_senders: meta.session_proto_senders,
             state: SessionState::Normal,
@@ -298,6 +302,16 @@ impl QuicSession {
             self.service_sender.clear();
             self.state = SessionState::Abnormal;
         }
+    }
+
+    #[inline]
+    fn pending_substream_events(&self) -> usize {
+        self.substreams.values().map(PriorityBuffer::len).sum()
+    }
+
+    #[inline]
+    fn substream_events_full(&self) -> bool {
+        self.pending_substream_events() > self.config.send_event_size()
     }
 
     #[inline]
@@ -598,7 +612,14 @@ impl QuicSession {
     }
 
     fn recv_service(&mut self, cx: &mut Context) -> Poll<Option<()>> {
-        match Pin::new(&mut self.service_receiver).as_mut().poll_next(cx) {
+        let allow_protocol_message = !self.substream_events_full();
+
+        match poll_next_service_event(
+            &mut self.service_receiver,
+            &mut self.pending_service_events,
+            allow_protocol_message,
+            cx,
+        ) {
             Poll::Ready(Some((priority, event))) => {
                 if !self.state.is_normal() {
                     Poll::Ready(None)
