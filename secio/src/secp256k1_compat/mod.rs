@@ -1,4 +1,8 @@
-pub use secp256k1::{Message, PublicKey, SecretKey, constants::SECRET_KEY_SIZE, ecdsa::Signature};
+pub use secp256k1::{
+    Message, PublicKey, SecretKey,
+    constants::{PUBLIC_KEY_SIZE as COMPRESSED_PUBLIC_KEY_SIZE, SECRET_KEY_SIZE},
+    ecdsa::Signature,
+};
 
 pub fn from_secret_key(secret: &SecretKey) -> PublicKey {
     let secp = secp256k1::Secp256k1::signing_only();
@@ -28,7 +32,14 @@ pub fn secret_key_from_slice(key: &[u8]) -> Result<SecretKey, secp256k1::Error> 
     SecretKey::from_slice(key)
 }
 
+pub fn is_canonical_compressed_pubkey(key: &[u8]) -> bool {
+    pubkey_from_slice(key).is_ok()
+}
+
 pub fn pubkey_from_slice(key: &[u8]) -> Result<PublicKey, secp256k1::Error> {
+    if key.len() != COMPRESSED_PUBLIC_KEY_SIZE || !matches!(key[0], 0x02 | 0x03) {
+        return Err(secp256k1::Error::InvalidPublicKey);
+    }
     PublicKey::from_slice(key)
 }
 
