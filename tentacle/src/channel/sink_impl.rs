@@ -80,6 +80,20 @@ impl<T> Sink<T> for &UnboundedSender<T> {
 /// while the `QuickSinkExt` will use the quick series interface as the sending method.
 /// Currently, only simple send async is implemented.
 pub trait QuickSinkExt<Item>: Sink<Item> {
+    fn poll_quick_ready(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), Self::Error>> {
+        self.poll_ready(cx)
+    }
+
+    fn poll_quick_flush(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), Self::Error>> {
+        self.poll_flush(cx)
+    }
+
     fn start_quick_send(&mut self, item: Item) -> Result<(), Self::Error>;
 
     fn quick_send(&mut self, item: Item) -> QuickSend<'_, Self, Item>
@@ -91,6 +105,23 @@ pub trait QuickSinkExt<Item>: Sink<Item> {
 }
 
 impl<T> QuickSinkExt<T> for Sender<T> {
+    fn poll_quick_ready(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), Self::Error>> {
+        (*self).poll_quick_ready(cx)
+    }
+
+    fn poll_quick_flush(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), Self::Error>> {
+        match (*self).poll_quick_ready(cx) {
+            Poll::Ready(Err(ref e)) if e.is_disconnected() => Poll::Ready(Ok(())),
+            x => x,
+        }
+    }
+
     fn start_quick_send(&mut self, msg: T) -> Result<(), Self::Error> {
         (*self).start_quick_send(msg)
     }
@@ -131,8 +162,8 @@ impl<Si: QuickSinkExt<Item> + Unpin + ?Sized, Item> Future for QuickSend<'_, Si,
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = &mut *self;
         if let Some(item) = this.item.take() {
-            let mut sink = Pin::new(&mut this.sink);
-            match sink.as_mut().poll_ready(cx)? {
+            let mut sink = Pin::new(&mut *this.sink);
+            match sink.as_mut().poll_quick_ready(cx)? {
                 Poll::Ready(()) => sink.as_mut().start_quick_send(item)?,
                 Poll::Pending => {
                     this.item = Some(item);
@@ -143,7 +174,7 @@ impl<Si: QuickSinkExt<Item> + Unpin + ?Sized, Item> Future for QuickSend<'_, Si,
 
         // we're done sending the item, but want to block on flushing the
         // sink
-        ready!(Pin::new(&mut this.sink).poll_flush(cx))?;
+        ready!(Pin::new(&mut *this.sink).poll_quick_flush(cx))?;
 
         Poll::Ready(Ok(()))
     }

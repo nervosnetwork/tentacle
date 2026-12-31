@@ -40,9 +40,11 @@ pub fn channel<T>(buffer: usize) -> (Sender<T>, Receiver<T>) {
     let inner = Arc::new(BoundedInner {
         buffer,
         state: AtomicUsize::new(INIT_STATE),
+        quick_state: AtomicUsize::new(INIT_STATE),
         message_queue: Queue::new(),
         quick_message_queue: Queue::new(),
         parked_queue: Queue::new(),
+        quick_parked_queue: Queue::new(),
         num_senders: AtomicUsize::new(1),
         recv_task: AtomicWaker::new(),
     });
@@ -51,6 +53,8 @@ pub fn channel<T>(buffer: usize) -> (Sender<T>, Receiver<T>) {
         inner: inner.clone(),
         sender_task: Arc::new(Mutex::new(SenderTask::new())),
         maybe_parked: AtomicBool::new(false),
+        quick_sender_task: Arc::new(Mutex::new(SenderTask::new())),
+        quick_maybe_parked: AtomicBool::new(false),
     };
 
     let rx = Receiver { inner: Some(inner) };
@@ -63,18 +67,26 @@ struct BoundedInner<T> {
     // Max buffer size of the channel. If `None` then the channel is unbounded.
     buffer: usize,
 
-    // Internal channel state. Consists of the number of messages stored in the
-    // channel as well as a flag signalling that the channel is closed.
+    // Internal channel state for normal-priority messages. Consists of the
+    // number of normal-priority messages stored in the channel as well as a
+    // flag signalling that the channel is closed.
     state: AtomicUsize,
+
+    // Independent channel state for high-priority messages so that normal-
+    // priority saturation cannot park or reject high-priority sends.
+    quick_state: AtomicUsize,
 
     // Atomic, FIFO queue used to send messages to the receiver
     message_queue: Queue<T>,
 
-    // Atomic, FIFO queue used to send messages to the receiver
+    // Atomic, FIFO queue used to send high-priority messages to the receiver
     quick_message_queue: Queue<T>,
 
-    // Atomic, FIFO queue used to send parked task handles to the receiver.
+    // Atomic, FIFO queue used to send parked normal-priority task handles to the receiver.
     parked_queue: Queue<Arc<Mutex<SenderTask>>>,
+
+    // Atomic, FIFO queue used to send parked high-priority task handles to the receiver.
+    quick_parked_queue: Queue<Arc<Mutex<SenderTask>>>,
 
     // Number of senders in existence
     num_senders: AtomicUsize,
@@ -90,14 +102,33 @@ impl<T> BoundedInner<T> {
         MAX_CAPACITY - self.buffer
     }
 
-    // Clear `open` flag in the state, keep `num_messages` intact.
+    // Clear `open` flag in both normal and high-priority states, keeping message counts intact.
     fn set_closed(&self) {
-        let curr = self.state.load(SeqCst);
-        if !decode_state(curr).is_open {
-            return;
+        if decode_state(self.state.load(SeqCst)).is_open {
+            self.state.fetch_and(!OPEN_MASK, SeqCst);
         }
+        if decode_state(self.quick_state.load(SeqCst)).is_open {
+            self.quick_state.fetch_and(!OPEN_MASK, SeqCst);
+        }
+    }
 
-        self.state.fetch_and(!OPEN_MASK, SeqCst);
+    fn state_for(&self, priority: Priority) -> &AtomicUsize {
+        match priority {
+            Priority::High => &self.quick_state,
+            Priority::Normal => &self.state,
+        }
+    }
+
+    fn parked_queue_for(&self, priority: Priority) -> &Queue<Arc<Mutex<SenderTask>>> {
+        match priority {
+            Priority::High => &self.quick_parked_queue,
+            Priority::Normal => &self.parked_queue,
+        }
+    }
+
+    fn is_closed_and_empty(&self) -> bool {
+        decode_state(self.state.load(SeqCst)).is_closed()
+            && decode_state(self.quick_state.load(SeqCst)).is_closed()
     }
 }
 
@@ -133,22 +164,39 @@ struct BoundedSenderInner<T> {
     // Channel state shared between the sender and receiver.
     inner: Arc<BoundedInner<T>>,
 
-    // Handle to the task that is blocked on this sender. This handle is sent
-    // to the receiver half in order to be notified when the sender becomes
-    // unblocked.
+    // Handle to the task that is blocked on normal-priority sends. This handle
+    // is sent to the receiver half in order to be notified when normal-priority
+    // capacity becomes available.
     sender_task: Arc<Mutex<SenderTask>>,
 
-    // `true` if the sender might be blocked. This is an optimization to avoid
-    // having to lock the mutex most of the time.
+    // `true` if the sender might be blocked on normal-priority sends.
     maybe_parked: AtomicBool,
+
+    // Independent task handle and parked flag for high-priority sends.
+    quick_sender_task: Arc<Mutex<SenderTask>>,
+    quick_maybe_parked: AtomicBool,
 }
 
 impl<T> BoundedSenderInner<T> {
+    fn sender_task_for(&self, priority: Priority) -> &Arc<Mutex<SenderTask>> {
+        match priority {
+            Priority::High => &self.quick_sender_task,
+            Priority::Normal => &self.sender_task,
+        }
+    }
+
+    fn maybe_parked_for(&self, priority: Priority) -> &AtomicBool {
+        match priority {
+            Priority::High => &self.quick_maybe_parked,
+            Priority::Normal => &self.maybe_parked,
+        }
+    }
+
     /// Attempts to send a message on this `Sender`, returning the message
     /// if there was an error.
     fn try_send(&self, msg: T, priority: Priority) -> Result<(), TrySendError<T>> {
-        // If the sender is currently blocked, reject the message
-        if !self.poll_unparked(None).is_ready() {
+        // If the sender is currently blocked for this priority lane, reject the message
+        if !self.poll_unparked(priority, None).is_ready() {
             return Err(TrySendError {
                 err: SendError {
                     kind: SendErrorKind::Full,
@@ -157,7 +205,7 @@ impl<T> BoundedSenderInner<T> {
             });
         }
 
-        // The channel has capacity to accept the message, so send it
+        // The channel has capacity for this priority lane, so send it
         self.do_send_b(msg, priority)
     }
 
@@ -165,21 +213,21 @@ impl<T> BoundedSenderInner<T> {
     // Can be called only by bounded sender.
     #[allow(clippy::debug_assert_with_mut_call)]
     fn do_send_b(&self, msg: T, priority: Priority) -> Result<(), TrySendError<T>> {
-        // Anyone callig do_send *should* make sure there is room first,
+        // Anyone calling do_send *should* make sure there is room first,
         // but assert here for tests as a sanity check.
-        debug_assert!(self.poll_unparked(None).is_ready());
+        debug_assert!(self.poll_unparked(priority, None).is_ready());
 
-        // First, increment the number of messages contained by the channel.
+        // First, increment the number of messages contained in this priority lane.
         // This operation will also atomically determine if the sender task
-        // should be parked.
+        // should be parked for this lane.
         //
         // `None` is returned in the case that the channel has been closed by the
         // receiver. This happens when `Receiver::close` is called or the
         // receiver is dropped.
-        let park_self = match self.inc_num_messages() {
+        let park_self = match self.inc_num_messages(priority) {
             Some(num_messages) => {
-                // Block if the current number of pending messages has exceeded
-                // the configured buffer size
+                // Block if the current number of pending messages in this
+                // priority lane has exceeded the configured buffer size
                 num_messages > self.inner.buffer
             }
             None => {
@@ -192,15 +240,10 @@ impl<T> BoundedSenderInner<T> {
             }
         };
 
-        // If the channel has reached capacity, then the sender task needs to
-        // be parked. This will send the task handle on the parked task queue.
-        //
-        // However, when `do_send` is called while dropping the `Sender`,
-        // `task::current()` can't be called safely. In this case, in order to
-        // maintain internal consistency, a blank message is pushed onto the
-        // parked task queue.
+        // If this priority lane has reached capacity, park the sender task on
+        // the lane's parked task queue.
         if park_self {
-            self.park();
+            self.park(priority);
         }
 
         self.queue_push_and_signal(msg, priority);
@@ -221,9 +264,11 @@ impl<T> BoundedSenderInner<T> {
         self.inner.recv_task.wake();
     }
 
-    // Increment the number of queued messages. Returns the resulting number.
-    fn inc_num_messages(&self) -> Option<usize> {
-        let mut curr = self.inner.state.load(SeqCst);
+    // Increment the number of queued messages for the given priority lane.
+    // Returns the resulting number.
+    fn inc_num_messages(&self, priority: Priority) -> Option<usize> {
+        let state_atomic = self.inner.state_for(priority);
+        let mut curr = state_atomic.load(SeqCst);
 
         loop {
             let mut state = decode_state(curr);
@@ -245,55 +290,59 @@ impl<T> BoundedSenderInner<T> {
             state.num_messages += 1;
 
             let next = encode_state(&state);
-            match self
-                .inner
-                .state
-                .compare_exchange(curr, next, SeqCst, SeqCst)
-            {
+            match state_atomic.compare_exchange(curr, next, SeqCst, SeqCst) {
                 Ok(_) => return Some(state.num_messages),
                 Err(actual) => curr = actual,
             }
         }
     }
 
-    fn park(&self) {
+    fn park(&self, priority: Priority) {
+        let sender_task = self.sender_task_for(priority);
         {
-            let mut sender = self.sender_task.lock();
+            let mut sender = sender_task.lock();
             sender.task = None;
             sender.is_parked = true;
         }
 
-        // Send handle over queue
-        let t = self.sender_task.clone();
-        self.inner.parked_queue.push(t);
+        // Send handle over this priority lane's parked queue
+        let t = sender_task.clone();
+        self.inner.parked_queue_for(priority).push(t);
 
         // Check to make sure we weren't closed after we sent our task on the
         // queue
-        let state = decode_state(self.inner.state.load(SeqCst));
-        self.maybe_parked.store(state.is_open, Relaxed);
+        let state = decode_state(self.inner.state_for(priority).load(SeqCst));
+        self.maybe_parked_for(priority)
+            .store(state.is_open, Relaxed);
     }
 
     /// Polls the channel to determine if there is guaranteed capacity to send
-    /// at least one item without waiting.
-    ///
-    /// # Return value
-    ///
-    /// This method returns:
-    ///
-    /// - `Poll::Ready(Ok(_))` if there is sufficient capacity;
-    /// - `Poll::Pending` if the channel may not have
-    ///   capacity, in which case the current task is queued to be notified once
-    ///   capacity is available;
-    /// - `Poll::Ready(Err(SendError))` if the receiver has been dropped.
-    fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), SendError>> {
-        let state = decode_state(self.inner.state.load(SeqCst));
+    /// at least one item at the given priority without waiting.
+    fn poll_ready_with_priority(
+        &self,
+        priority: Priority,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), SendError>> {
+        let state = decode_state(self.inner.state_for(priority).load(SeqCst));
         if !state.is_open {
             return Poll::Ready(Err(SendError {
                 kind: SendErrorKind::Disconnected,
             }));
         }
 
-        self.poll_unparked(Some(cx)).map(Ok)
+        self.poll_unparked(priority, Some(cx)).map(Ok)
+    }
+
+    /// Polls the channel to determine if there is guaranteed capacity to send
+    /// at least one normal-priority item without waiting.
+    fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), SendError>> {
+        self.poll_ready_with_priority(Priority::Normal, cx)
+    }
+
+    /// Polls the channel to determine if there is guaranteed capacity to send
+    /// at least one high-priority item without waiting.
+    fn poll_quick_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), SendError>> {
+        self.poll_ready_with_priority(Priority::High, cx)
     }
 
     /// Returns whether the senders send to the same receiver.
@@ -311,6 +360,7 @@ impl<T> BoundedSenderInner<T> {
     /// Returns whether this channel is closed without needing a context.
     fn is_closed(&self) -> bool {
         !decode_state(self.inner.state.load(SeqCst)).is_open
+            || !decode_state(self.inner.quick_state.load(SeqCst)).is_open
     }
 
     /// Closes this channel from the sender side, preventing any new messages.
@@ -323,15 +373,16 @@ impl<T> BoundedSenderInner<T> {
         self.inner.recv_task.wake();
     }
 
-    fn poll_unparked(&self, cx: Option<&mut Context<'_>>) -> Poll<()> {
+    fn poll_unparked(&self, priority: Priority, cx: Option<&mut Context<'_>>) -> Poll<()> {
+        let maybe_parked = self.maybe_parked_for(priority);
         // First check the `maybe_parked` variable. This avoids acquiring the
         // lock in most cases
-        if self.maybe_parked.load(Relaxed) {
+        if maybe_parked.load(Relaxed) {
             // Get a lock on the task handle
-            let mut task = self.sender_task.lock();
+            let mut task = self.sender_task_for(priority).lock();
 
             if !task.is_parked {
-                self.maybe_parked.store(false, Relaxed);
+                maybe_parked.store(false, Relaxed);
                 return Poll::Ready(());
             }
 
@@ -379,6 +430,8 @@ impl<T> Clone for BoundedSenderInner<T> {
                             inner: self.inner.clone(),
                             sender_task: Arc::new(Mutex::new(SenderTask::new())),
                             maybe_parked: AtomicBool::new(false),
+                            quick_sender_task: Arc::new(Mutex::new(SenderTask::new())),
+                            quick_maybe_parked: AtomicBool::new(false),
                         };
                     }
                 }
@@ -457,7 +510,7 @@ impl<T> Sender<T> {
         let mut msg = Some(msg);
         poll_fn(|cx| {
             let item = msg.take().unwrap();
-            match self.poll_ready(cx)? {
+            match self.poll_quick_ready(cx)? {
                 Poll::Ready(()) => Poll::Ready(self.start_quick_send(item)),
                 Poll::Pending => {
                     msg = Some(item);
@@ -503,6 +556,15 @@ impl<T> Sender<T> {
             kind: SendErrorKind::Disconnected,
         })?;
         inner.poll_ready(cx)
+    }
+
+    /// Polls the channel to determine if there is guaranteed capacity to send
+    /// at least one high-priority item without waiting.
+    pub fn poll_quick_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), SendError>> {
+        let inner = self.0.as_ref().ok_or(SendError {
+            kind: SendErrorKind::Disconnected,
+        })?;
+        inner.poll_quick_ready(cx)
     }
 
     /// Returns whether this channel is closed without needing a context.
@@ -568,9 +630,12 @@ impl<T> Receiver<T> {
         if let Some(inner) = &mut self.inner {
             inner.set_closed();
 
-            // Wake up any threads waiting as they'll see that we've closed the
-            // channel and will continue on their merry way.
+            // Wake up any threads waiting on either priority lane as they'll
+            // see that we've closed the channel and continue.
             while let Some(task) = unsafe { inner.parked_queue.pop_spin() } {
+                task.lock().notify();
+            }
+            while let Some(task) = unsafe { inner.quick_parked_queue.pop_spin() } {
                 task.lock().notify();
             }
         }
@@ -599,40 +664,37 @@ impl<T> Receiver<T> {
         // Pop off a message
         match unsafe { inner.quick_message_queue.pop_spin() } {
             Some(msg) => {
-                // If there are any parked task handles in the parked queue,
-                // pop one and unpark it.
-                self.unpark_one();
+                // If there are any parked high-priority task handles, pop one and unpark it.
+                self.unpark_one(Priority::High);
 
-                // Decrement number of messages
-                self.dec_num_messages();
+                // Decrement number of high-priority messages
+                self.dec_num_messages(Priority::High);
 
                 Poll::Ready(Some((Priority::High, msg)))
             }
             None => {
                 match unsafe { inner.message_queue.pop_spin() } {
                     Some(msg) => {
-                        // If there are any parked task handles in the parked queue,
-                        // pop one and unpark it.
-                        self.unpark_one();
+                        // If there are any parked normal-priority task handles, pop one and unpark it.
+                        self.unpark_one(Priority::Normal);
 
-                        // Decrement number of messages
-                        self.dec_num_messages();
+                        // Decrement number of normal-priority messages
+                        self.dec_num_messages(Priority::Normal);
 
                         Poll::Ready(Some((Priority::Normal, msg)))
                     }
                     None => {
-                        let state = decode_state(inner.state.load(SeqCst));
-                        if state.is_closed() {
+                        if inner.is_closed_and_empty() {
                             // If closed flag is set AND there are no pending messages
-                            // it means end of stream
+                            // in either priority lane, it means end of stream
                             self.inner = None;
                             Poll::Ready(None)
                         } else {
                             // If queue is open, we need to return Pending
                             // to be woken up when new messages arrive.
-                            // If queue is closed but num_messages is non-zero,
-                            // it means that senders updated the state,
-                            // but didn't put message to queue yet,
+                            // If queue is closed but either lane still has
+                            // num_messages > 0, it means that senders updated
+                            // the state, but didn't put message to queue yet,
                             // so we need to park until sender unparks the task
                             // after queueing the message.
                             Poll::Pending
@@ -643,21 +705,21 @@ impl<T> Receiver<T> {
         }
     }
 
-    // Unpark a single task handle if there is one pending in the parked queue
-    fn unpark_one(&mut self) {
+    // Unpark a single task handle if there is one pending in the given lane's parked queue
+    fn unpark_one(&mut self, priority: Priority) {
         if let Some(inner) = &mut self.inner {
-            if let Some(task) = unsafe { inner.parked_queue.pop_spin() } {
+            if let Some(task) = unsafe { inner.parked_queue_for(priority).pop_spin() } {
                 task.lock().notify();
             }
         }
     }
 
-    fn dec_num_messages(&self) {
+    fn dec_num_messages(&self, priority: Priority) {
         if let Some(inner) = &self.inner {
             // OPEN_MASK is highest bit, so it's unaffected by subtraction
             // unless there's underflow, and we know there's no underflow
             // because number of messages at this point is always > 0.
-            inner.state.fetch_sub(1, SeqCst);
+            inner.state_for(priority).fetch_sub(1, SeqCst);
         }
     }
 }
@@ -706,10 +768,9 @@ impl<T> Drop for Receiver<T> {
                     Poll::Ready(Some(_)) => {}
                     Poll::Ready(None) => break,
                     Poll::Pending => {
-                        let state = decode_state(self.inner.as_ref().unwrap().state.load(SeqCst));
-
-                        // If the channel is closed, then there is no need to park.
-                        if state.is_closed() {
+                        // If the channel is closed and both priority lanes are empty,
+                        // then there is no need to park.
+                        if self.inner.as_ref().unwrap().is_closed_and_empty() {
                             break;
                         }
 
