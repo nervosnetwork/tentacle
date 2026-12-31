@@ -77,6 +77,16 @@ impl AsyncWrite for SubstreamInner {
     }
 }
 
+/// Roll back the session pending byte counter for a dropped outbound protocol
+/// message. No-op for non-`Message` variants since only `Message` carries
+/// bytes accounted in `SessionContext::pending_data_size`.
+#[inline]
+pub(crate) fn decr_pending_protocol_message(context: &SessionContext, event: ProtocolEvent) {
+    if let ProtocolEvent::Message { data } = event {
+        context.decr_pending_data_size(data.len());
+    }
+}
+
 /// Event generated/received by the protocol stream
 #[derive(Debug)]
 pub(crate) enum ProtocolEvent {
@@ -328,6 +338,16 @@ where
         }
     }
 
+    fn clear_write_buffers(&mut self) {
+        let data_size = self
+            .high_write_buf
+            .drain(..)
+            .chain(self.write_buf.drain(..))
+            .map(|frame| frame.len())
+            .sum();
+        self.context.decr_pending_data_size(data_size);
+    }
+
     /// Sink `start_send` Ready -> data send to buffer
     /// Sink `start_send` NotReady -> buffer full need poll complete
     #[inline]
@@ -340,11 +360,18 @@ where
         let data_size = frame.len();
         let mut sink = Pin::new(&mut self.substream);
 
-        match sink.as_mut().poll_ready(cx)? {
-            Poll::Ready(()) => {
-                sink.as_mut().start_send(frame)?;
+        match sink.as_mut().poll_ready(cx) {
+            Poll::Ready(Ok(())) => {
+                if let Err(err) = sink.as_mut().start_send(frame) {
+                    self.context.decr_pending_data_size(data_size);
+                    return Err(err);
+                }
                 self.context.decr_pending_data_size(data_size);
                 Ok(false)
+            }
+            Poll::Ready(Err(err)) => {
+                self.context.decr_pending_data_size(data_size);
+                Err(err)
             }
             Poll::Pending => {
                 self.push_front(priority, frame);
@@ -388,6 +415,16 @@ where
     /// Close protocol sub stream
     fn close_proto_stream(&mut self, cx: &mut Context) {
         self.event_receiver.close();
+        // Drain any in-flight messages that the session pushed into our event
+        // channel but have not yet been polled. Their bytes were counted into
+        // `pending_data_size` when the service enqueued them; if we drop them
+        // silently the counter would leak.
+        while let Ok(Some((_, event))) = self.event_receiver.try_next() {
+            decr_pending_protocol_message(&self.context, event);
+        }
+        // Any frames still queued here will be dropped together with this
+        // substream, roll back their pending byte accounting before dropping.
+        self.clear_write_buffers();
         if let Poll::Ready(Err(e)) = Pin::new(self.substream.get_mut()).poll_shutdown(cx) {
             log::trace!("sub stream poll shutdown err {}", e)
         }
@@ -454,6 +491,7 @@ where
             Ok(encode_err) => self.record_fatal_error(encode_err),
             Err(io_err) => {
                 self.dead = true;
+                self.clear_write_buffers();
                 if !is_ignorable_close_error(&io_err) && self.pending_error.is_none() {
                     self.pending_error = Some(io_err);
                 }
@@ -464,6 +502,7 @@ where
     /// Record a local codec or hook error verbatim without transport-disconnect filtering.
     fn record_fatal_error(&mut self, error: io::Error) {
         self.dead = true;
+        self.clear_write_buffers();
         if self.pending_error.is_none() {
             self.pending_error = Some(error);
         }
@@ -487,7 +526,7 @@ where
                 }
             }
             ProtocolEvent::Close { .. } => {
-                self.write_buf.clear();
+                self.clear_write_buffers();
                 self.dead = true;
             }
             _ => (),
@@ -850,6 +889,16 @@ where
         }
     }
 
+    fn clear_write_buffers(&mut self) {
+        let data_size = self
+            .high_write_buf
+            .drain(..)
+            .chain(self.write_buf.drain(..))
+            .map(|frame| frame.len())
+            .sum();
+        self.context.decr_pending_data_size(data_size);
+    }
+
     /// Sink `start_send` Ready -> data send to buffer
     /// Sink `start_send` NotReady -> buffer full need poll complete
     #[inline]
@@ -862,11 +911,18 @@ where
         let data_size = frame.len();
         let mut sink = Pin::new(&mut self.substream);
 
-        match sink.as_mut().poll_ready(cx)? {
-            Poll::Ready(()) => {
-                sink.as_mut().start_send(frame)?;
+        match sink.as_mut().poll_ready(cx) {
+            Poll::Ready(Ok(())) => {
+                if let Err(err) = sink.as_mut().start_send(frame) {
+                    self.context.decr_pending_data_size(data_size);
+                    return Err(err);
+                }
                 self.context.decr_pending_data_size(data_size);
                 Ok(false)
+            }
+            Poll::Ready(Err(err)) => {
+                self.context.decr_pending_data_size(data_size);
+                Err(err)
             }
             Poll::Pending => {
                 self.push_front(priority, frame);
@@ -935,7 +991,7 @@ where
                 }
             }
             ProtocolEvent::Close { .. } => {
-                self.write_buf.clear();
+                self.clear_write_buffers();
                 self.dead = true;
             }
             _ => (),
@@ -1005,6 +1061,7 @@ where
     /// Tagged `EncodeError` values are unwrapped and always preserved verbatim.
     fn record_error(&mut self, error: io::Error) {
         self.dead = true;
+        self.clear_write_buffers();
         match take_encode_error(error) {
             Ok(encode_err) => self.queue_error(encode_err),
             Err(io_err) => {
@@ -1017,6 +1074,20 @@ where
 
     fn close_proto_stream(&mut self, cx: &mut Context) -> Poll<()> {
         self.event_receiver.close();
+        // Drain any in-flight messages that the session pushed into our event
+        // channel but have not yet been polled. Their bytes were counted into
+        // `pending_data_size` when the service enqueued them; if we drop them
+        // silently the counter would leak. Guard with `is_terminated()` since
+        // `close_proto_stream` can be polled more than once if `poll_close`
+        // returns `Pending`.
+        if !futures::stream::FusedStream::is_terminated(&self.event_receiver) {
+            while let Ok(Some((_, event))) = self.event_receiver.try_next() {
+                decr_pending_protocol_message(&self.context, event);
+            }
+        }
+        // Any frames still queued here will be dropped together with this
+        // substream, roll back their pending byte accounting before dropping.
+        self.clear_write_buffers();
         if !self.context.closed.load(Ordering::SeqCst) {
             if self.poll_close_substream(cx).is_pending() {
                 if !self.event_sender.is_empty() {
