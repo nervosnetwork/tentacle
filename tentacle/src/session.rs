@@ -160,6 +160,84 @@ pub(crate) enum SessionEvent {
     },
 }
 
+/// Single cancelable idle-timeout scheduler per session (shared by yamux and QUIC).
+///
+/// Only one timer task is alive per session at any moment: rescheduling,
+/// opening a protocol, or dropping the session cancels any previous sleeping
+/// `delay_for(timeout)` task immediately, preventing timer-task accumulation
+/// under repeated protocol open/close churn. The monotonic `generation` counter
+/// still filters out stale `TimeoutCheck` events that were already enqueued.
+pub(crate) struct IdleTimeoutGuard {
+    timeout: Duration,
+    generation: u64,
+    cancel: Option<futures::channel::oneshot::Sender<()>>,
+}
+
+impl IdleTimeoutGuard {
+    pub(crate) fn new(
+        timeout: Duration,
+        proto_event_sender: mpsc::Sender<ProtocolEvent>,
+        future_task_sender: mpsc::Sender<BoxedFutureTask>,
+    ) -> Self {
+        let mut guard = Self {
+            timeout,
+            generation: 0,
+            cancel: None,
+        };
+        guard.schedule_next(proto_event_sender, future_task_sender);
+        guard
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        if let Some(tx) = self.cancel.take() {
+            let _ignore = tx.send(());
+        }
+    }
+
+    pub(crate) fn schedule_next(
+        &mut self,
+        mut proto_event_sender: mpsc::Sender<ProtocolEvent>,
+        mut future_task_sender: mpsc::Sender<BoxedFutureTask>,
+    ) {
+        self.cancel();
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        let timeout = self.timeout;
+        let (cancel_tx, cancel_rx) = futures::channel::oneshot::channel();
+        self.cancel = Some(cancel_tx);
+
+        // NOTE: A Interval/Delay will block tokio runtime from gracefully shutdown.
+        //       So we spawn the send in FutureTaskManager and exit immediately on cancel.
+        crate::runtime::spawn(async move {
+            let delay = std::pin::pin!(crate::runtime::delay_for(timeout));
+            if let future::Either::Left(((), _)) = future::select(delay, cancel_rx).await {
+                let task = Box::pin(async move {
+                    if proto_event_sender
+                        .send(ProtocolEvent::TimeoutCheck(generation))
+                        .await
+                        .is_err()
+                    {
+                        trace!("timeout check send err")
+                    }
+                });
+                if future_task_sender.send(task).await.is_err() {
+                    trace!("timeout check task send err")
+                }
+            }
+        });
+    }
+}
+
+impl Drop for IdleTimeoutGuard {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 /// Wrapper for real data streams, such as TCP stream
 pub(crate) struct Session {
     control: Control,
@@ -170,6 +248,7 @@ pub(crate) struct Session {
     config: SessionConfig,
 
     timeout: Duration,
+    idle_timeout: IdleTimeoutGuard,
 
     keep_buffer: bool,
 
@@ -216,23 +295,11 @@ impl Session {
         let socket = YamuxSession::new(socket, meta.config.yamux_config, meta.context.ty.into());
         let control = socket.control();
         let (proto_event_sender, proto_event_receiver) = mpsc::channel(meta.config.channel_size);
-        let mut interval = proto_event_sender.clone();
-
-        // NOTE: A Interval/Delay will block tokio runtime from gracefully shutdown.
-        //       So we spawn it in FutureTaskManager
-        let mut future_task_sender_ = future_task_sender.clone();
-        let timeout = meta.timeout;
-        crate::runtime::spawn(async move {
-            crate::runtime::delay_for(timeout).await;
-            let task = Box::pin(async move {
-                if interval.send(ProtocolEvent::TimeoutCheck).await.is_err() {
-                    trace!("timeout check send err")
-                }
-            });
-            if future_task_sender_.send(task).await.is_err() {
-                trace!("timeout check task send err")
-            }
-        });
+        let idle_timeout = IdleTimeoutGuard::new(
+            meta.timeout,
+            proto_event_sender.clone(),
+            future_task_sender.clone(),
+        );
         // background inner socket
         let sid = meta.context.id;
         crate::runtime::spawn(
@@ -245,6 +312,7 @@ impl Session {
             protocol_configs_by_id: meta.protocol_configs_by_id,
             config: meta.config,
             timeout: meta.timeout,
+            idle_timeout,
             context: meta.context,
             service_control: meta.service_control,
             keep_buffer: meta.keep_buffer,
@@ -525,11 +593,20 @@ impl Session {
                 version,
             } => {
                 self.open_protocol(cx, proto_name, version, substream);
+                if !self.substreams.is_empty() {
+                    self.idle_timeout.cancel();
+                }
             }
             ProtocolEvent::Close { id, proto_id } => {
                 debug!("session [{}] proto [{}] closed", self.context.id, proto_id);
                 if self.substreams.remove(&id).is_some() {
                     self.proto_streams.remove(&proto_id);
+                    if self.substreams.is_empty() {
+                        self.idle_timeout.schedule_next(
+                            self.proto_event_sender.clone(),
+                            self.future_task_sender.clone(),
+                        );
+                    }
                 }
             }
             ProtocolEvent::Message { .. } => unreachable!(),
@@ -553,7 +630,11 @@ impl Session {
                     },
                 )
             }
-            ProtocolEvent::TimeoutCheck => {
+            ProtocolEvent::TimeoutCheck(generation) => {
+                if generation != self.idle_timeout.generation() {
+                    return;
+                }
+
                 if self.substreams.is_empty() {
                     self.event_output(
                         cx,

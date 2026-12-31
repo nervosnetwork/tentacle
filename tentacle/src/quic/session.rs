@@ -107,6 +107,7 @@ pub(crate) struct QuicSession {
 
     config: SessionConfig,
     timeout: Duration,
+    idle_timeout: crate::session::IdleTimeoutGuard,
     keep_buffer: bool,
     state: SessionState,
     context: Arc<SessionContext>,
@@ -158,22 +159,11 @@ impl QuicSession {
         // Channel between the session loop and the spawned substream tasks.
         let (proto_event_sender, proto_event_receiver) = mpsc::channel(meta.config.channel_size);
 
-        // Schedule a one-shot timeout-check tick so dangling sessions with no
-        // substream activity get garbage-collected. Mirrors the yamux session.
-        let mut interval = proto_event_sender.clone();
-        let mut future_task_sender_ = future_task_sender.clone();
-        let timeout = meta.timeout;
-        crate::runtime::spawn(async move {
-            crate::runtime::delay_for(timeout).await;
-            let task = Box::pin(async move {
-                if interval.send(ProtocolEvent::TimeoutCheck).await.is_err() {
-                    trace!("timeout check send err")
-                }
-            });
-            if future_task_sender_.send(task).await.is_err() {
-                trace!("timeout check task send err")
-            }
-        });
+        let idle_timeout = crate::session::IdleTimeoutGuard::new(
+            meta.timeout,
+            proto_event_sender.clone(),
+            future_task_sender.clone(),
+        );
 
         QuicSession {
             conn,
@@ -181,6 +171,7 @@ impl QuicSession {
             protocol_configs_by_id: meta.protocol_configs_by_id,
             config: meta.config,
             timeout: meta.timeout,
+            idle_timeout,
             context: meta.context,
             service_control: meta.service_control,
             keep_buffer: meta.keep_buffer,
@@ -462,11 +453,20 @@ impl QuicSession {
                 version,
             } => {
                 self.open_protocol(cx, proto_name, version, substream);
+                if !self.substreams.is_empty() {
+                    self.idle_timeout.cancel();
+                }
             }
             ProtocolEvent::Close { id, proto_id } => {
                 debug!("session [{}] proto [{}] closed", self.context.id, proto_id);
                 if self.substreams.remove(&id).is_some() {
                     self.proto_streams.remove(&proto_id);
+                    if self.substreams.is_empty() {
+                        self.idle_timeout.schedule_next(
+                            self.proto_event_sender.clone(),
+                            self.future_task_sender.clone(),
+                        );
+                    }
                 }
             }
             ProtocolEvent::Message { .. } => unreachable!(),
@@ -490,7 +490,11 @@ impl QuicSession {
                     },
                 )
             }
-            ProtocolEvent::TimeoutCheck => {
+            ProtocolEvent::TimeoutCheck(generation) => {
+                if generation != self.idle_timeout.generation() {
+                    return;
+                }
+
                 if self.substreams.is_empty() {
                     self.event_output(
                         cx,
