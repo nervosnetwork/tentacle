@@ -4,10 +4,10 @@ use std::time::Duration;
 
 use crate::{
     ProtocolId, SessionId,
-    context::SessionContext,
+    context::{PendingDataGuard, SessionContext},
     error::{DialerErrorKind, ListenErrorKind, ProtocolHandleErrorKind},
     multiaddr::Multiaddr,
-    service::{TargetProtocol, TargetSession, future_task::BoxedFutureTask},
+    service::{TargetProtocol, future_task::BoxedFutureTask},
 };
 use bytes::Bytes;
 
@@ -148,13 +148,12 @@ pub enum ServiceEvent {
 pub(crate) enum ServiceTask {
     /// Send protocol data task
     ProtocolMessage {
-        /// Specify which sessions to send to,
-        /// None means broadcast
-        target: TargetSession,
         /// protocol id
         proto_id: ProtocolId,
         /// data
         data: Bytes,
+        /// One pre-queue byte reservation for every concrete target session.
+        reservations: Vec<PendingDataGuard>,
     },
     /// Open specify protocol
     ProtocolOpen {
