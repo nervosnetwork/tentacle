@@ -79,6 +79,7 @@ pub(crate) struct HandshakeContext<K> {
     pub(crate) timeout: Duration,
     pub(crate) ty: SessionType,
     pub(crate) remote_address: Multiaddr,
+    pub(crate) dial_address: Option<Multiaddr>,
     pub(crate) listen_address: Option<Multiaddr>,
 }
 
@@ -111,6 +112,7 @@ where
                             ty: self.ty,
                             error: HandshakeErrorKind::Timeout(error.to_string()),
                             address: self.remote_address,
+                            dial_address: self.dial_address,
                         }
                     }
                     Ok(res) => match res {
@@ -118,6 +120,7 @@ where
                             handle: Box::new(handle),
                             public_key: Some(public_key),
                             address: self.remote_address,
+                            dial_address: self.dial_address,
                             ty: self.ty,
                             listen_address: self.listen_address,
                         },
@@ -130,6 +133,7 @@ where
                                 ty: self.ty,
                                 error: HandshakeErrorKind::SecioError(error),
                                 address: self.remote_address,
+                                dial_address: self.dial_address,
                             }
                         }
                     },
@@ -143,6 +147,7 @@ where
                     handle: Box::new(socket),
                     public_key: None,
                     address: self.remote_address,
+                    dial_address: self.dial_address,
                     ty: self.ty,
                     listen_address: self.listen_address,
                 };
@@ -390,6 +395,7 @@ where
         let handshake_task = HandshakeContext {
             ty: SessionType::Inbound,
             remote_address,
+            dial_address: None,
             listen_address: Some(self.listen_addr.clone()),
             handshake_type: self.handshake_type.clone(),
             event_sender: self.event_sender.clone(),

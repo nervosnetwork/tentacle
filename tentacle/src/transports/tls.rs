@@ -39,7 +39,7 @@ async fn connect(
                 .map_err(|_| TransportErrorKind::TlsError("invalid dnsname".to_string()))?;
             let connector = TlsConnector::from(tls_client_config);
             Ok((
-                original.unwrap_or(addr),
+                addr,
                 Box::new(
                     connector
                         .connect(domain_name, stream)
@@ -79,8 +79,6 @@ impl TransportDial for TlsTransport {
         if let Some(domain_name) = parse_tls_domain_name(&address) {
             match DnsResolver::new(address.clone()) {
                 Some(dns) => {
-                    // Why do this?
-                    // Because here need to save the original address as an index to open the specified protocol.
                     let task = connect(
                         dns.map_err(|(multiaddr, io_error)| {
                             TransportErrorKind::DnsResolverError(multiaddr, io_error)
